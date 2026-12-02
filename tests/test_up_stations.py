@@ -87,8 +87,10 @@ def test_district_page_lists_one_pdf_per_constituency():
 
 # --------------------------------------------------------------------------
 class FakeHttp:
+    """The final CEO index; every district page is Ghaziabad's (labels "055 – Sahibabad")."""
+
     def get_text(self, url, **kw):
-        name = "up_ceo_ps_list_index.html" if url == CEO_INDEX else "up_ps_list_ghaziabad_2025.html"
+        name = "up_ceo_ps_list_final_index.html" if url == CEO_INDEX else "up_ps_list_ghaziabad_2025.html"
         return (FX / name).read_text(encoding="utf-8")
 
     def get_pdf(self, url, **kw):
@@ -126,10 +128,31 @@ def test_ingestion_stores_within_the_state_and_is_resumable(db):
 
 
 def test_a_list_for_a_constituency_not_in_the_state_is_not_stored(db):
-    # this database has no AC 55 in Uttar Pradesh: the list is refused, never attached
-    # to an AC with that number elsewhere
+    # this database has no AC 55 in Uttar Pradesh: the list is never attached to an AC with
+    # that number elsewhere (on the indexed page it is not even attributed: 55 is not one of
+    # the district's ACs)
     run = ss.load_up_polling_stations(db, FakeHttp(), districts=["Ghaziabad"], acs=(55,))
-    assert run.tally["blocked"] == 1 and db.query(PollingStation).count() == 0
+    assert run.tally["stored"] == 0 and db.query(PollingStation).count() == 0
+
+
+class BlockedIndexedPage(FakeHttp):
+    """Ghaziabad's indexed page refuses scripted requests; its fallback page works."""
+
+    def __init__(self):
+        self.urls = []
+
+    def get_text(self, url, **kw):
+        self.urls.append(url)
+        if "ghaziabad.nic.in" in url:
+            return "<html>Blocked site</html>"
+        return super().get_text(url)
+
+
+def test_fallback_page_is_used_when_the_indexed_page_refuses(db):
+    http = BlockedIndexedPage()
+    run = ss.load_up_polling_stations(db, http, districts=["Ghaziabad"], acs=(58,))
+    assert run.tally["stored"] == 1
+    assert any("s3waas" in u for u in http.urls)
 
 
 def test_unknown_district_is_refused(db):
@@ -140,6 +163,13 @@ def test_unknown_district_is_refused(db):
 def test_ceo_index_covers_all_75_districts_in_eci_spelling():
     index = parse_ceo_index((FX / "up_ceo_ps_list_index.html").read_text(encoding="utf-8"))
     assert len(index) == 75 and {"Bulandshahr", "Prayagraj", "Lucknow", "Varanasi"} <= set(index)
+
+
+def test_final_index_covers_all_75_districts_in_eci_spelling():
+    index = parse_ceo_index((FX / "up_ceo_ps_list_final_index.html").read_text(encoding="utf-8"))
+    assert len(index) == 75
+    assert {"Ambedkar Nagar", "Raebareli", "Pilibhit", "Gautam Buddha Nagar", "Sant Kabir Nagar",
+            "Shrawasti", "Siddharthnagar", "Sonbhadra", "Varanasi", "Baghpat"} <= set(index)
 
 
 def test_links_are_attributed_only_to_the_districts_acs():
@@ -166,3 +196,60 @@ class TestHeaderLabels:
         # Muradnagar: an unnumbered serial column first, label 8 missing
         found = {1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 7, 7: 8, 9: 10, 10: 11}
         assert _fill_labels(found, 11)[8] == 9
+
+
+# -- attribution on the final lists' district pages (November 2026) ---------------------------
+from app.services.state_stations import cache_path, candidates, edition_key  # noqa: E402
+from app.sources.ceo_uttar_pradesh.ps_lists import (  # noqa: E402
+    PsListEntry, document_url, fetchable_page,
+)
+
+STATE = {50: ["Chhaprouli", "छपरौली"], 51: ["Baraut", "बड़ौत"], 52: ["Baghpat", "बागपत"],
+         266: ["Kursi"], 267: ["Ram Nagar", "राम नगर"], 291: ["Tulsipur", "तुलसीपुर"],
+         292: ["Gainsari", "गैंसड़ी"], 3: ["Saharanpur Nagar"], 4: ["Saharanpur"]}
+
+
+def _acs(html, acs, district="X", url="https://x.nic.in/p/"):
+    return [(e.ac_number, e.url) for e in parse_district_page(html, district, set(acs), url, STATE)]
+
+
+def test_the_links_own_text_wins_over_a_block_naming_every_ac():
+    html = ('<p><a href="/a.pdf">50 – Chhaprouli</a> <a href="/b.pdf">51 – Baraut</a> '
+            '<a href="/c.pdf">52 – Baghpat</a></p>')
+    assert [n for n, _ in _acs(html, (50, 51, 52))] == [50, 51, 52]
+
+
+def test_names_attribute_links_without_numbers():
+    html = ('<li><a href="/t.pdf">तुलसीपुर (TULSIPUR)</a></li><li><a href="/g.pdf">गैन्सड़ी (GAINSADI)</a></li>'
+            '<table><tr><td>2. Ramnagar</td><td><a href="/r.pdf">Click Here</a></td></tr>'
+            '<tr><td>1. Kursi</td><td><a href="/k.pdf">Click Here</a></td></tr></table>')
+    assert sorted(n for n, _ in _acs(html, (266, 267, 291, 292))) == [266, 267, 291, 292]
+
+
+def test_the_longest_name_decides():
+    html = '<li><a href="/n.pdf">Saharanpur Nagar</a></li><li><a href="/s.pdf">Saharanpur</a></li>'
+    assert _acs(html, (3, 4)) == [(3, "https://x.nic.in/n.pdf"), (4, "https://x.nic.in/s.pdf")]
+
+
+def test_google_drive_files_and_folders():
+    assert document_url("https://drive.google.com/file/d/1VbHDj5nqLyrTOQ2YKPpDbJdMaZmf3TJr/view?usp=sharing") == \
+        "https://drive.google.com/uc?export=download&id=1VbHDj5nqLyrTOQ2YKPpDbJdMaZmf3TJr"
+    assert document_url("https://x.nic.in/notice/") is None
+    assert fetchable_page("https://drive.google.com/drive/folders/14M7E_eB3POsx6FEHetD-6dw4dxk7_SlR") == \
+        "https://drive.google.com/embeddedfolderview?id=14M7E_eB3POsx6FEHetD-6dw4dxk7_SlR"
+    html = ('<a href="https://drive.google.com/file/d/1oMCjkhbkyrH_yxOJ3bBDcdi-jNaRXRW8/view?usp=drive_web">'
+            '<div class="flip-entry-title">50 छपरौली.pdf</div></a>')
+    assert _acs(html, (50, 51))[0][0] == 50
+
+
+def test_only_the_newest_publication_is_tried():
+    e = lambda month, n: PsListEntry("X", 50, "50", f"https://cdn.s3waas.gov.in/s3ab12cd34ef/uploads/{month}/{n}.pdf")
+    drive = PsListEntry("X", 50, "50", "https://drive.google.com/uc?export=download&id=" + "a" * 25)
+    picked = candidates([e("2026/07", 1), drive, e("2026/11", 2), e("2026/11", 3)])
+    assert [edition_key(p.url) for p in picked] == ["2026/11", "2026/11", ""]
+
+
+def test_cached_lists_are_named_by_url():
+    a = cache_path("Agra", 87, "https://cdn.s3waas.gov.in/s3a/uploads/2026/07/1.pdf")
+    b = cache_path("Agra", 87, "https://cdn.s3waas.gov.in/s3a/uploads/2026/11/2.pdf")
+    assert a != b and a.name.startswith("AC87_")

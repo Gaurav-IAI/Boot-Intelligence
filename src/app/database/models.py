@@ -112,6 +112,10 @@ class PollingStation(Base, TimestampMixin):
     area_description: Mapped[str | None] = mapped_column(Text)
     # electors as printed in the polling-station list (UP district lists print it)
     elector_count: Mapped[int | None] = mapped_column(Integer)
+    # how the row was read: "text" (a PDF's text layer) or "ocr" (a scanned list). OCR rows
+    # are never Verified; NULL for sources that predate the column (text or official APIs).
+    extraction_method: Mapped[str | None] = mapped_column(String(16))
+    extraction_confidence: Mapped[float | None] = mapped_column(Float)
     edition: Mapped[str] = mapped_column(String(32), default="SIR-2026")
     source: Mapped[str] = mapped_column(String(64))
     source_url: Mapped[str | None] = mapped_column(Text)

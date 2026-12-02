@@ -20,6 +20,8 @@ ADDITIVE_COLUMNS: list[tuple[str, str, str]] = [
     ("part_mapping", "state_id", "INTEGER"),
     ("election_results", "candidates_json", "TEXT"),
     ("polling_stations", "elector_count", "INTEGER"),
+    ("polling_stations", "extraction_method", "VARCHAR(16)"),
+    ("polling_stations", "extraction_confidence", "FLOAT"),
 ]
 
 

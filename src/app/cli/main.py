@@ -499,6 +499,8 @@ def cmd_stations(
     acs: str = typer.Option("all", "--acs", help="'all' or comma-separated AC numbers"),
     refresh: bool = typer.Option(False, "--refresh", help="re-process lists already stored or blocked"),
     resume: bool = typer.Option(True, "--resume/--no-resume", help="reuse downloaded PDFs"),
+    ocr: bool = typer.Option(True, "--ocr/--no-ocr",
+                             help="read scanned lists by OCR (needs Tesseract with hin); OCR rows are review-only"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ):
     """Load current (SIR 2026) polling stations for Uttar Pradesh from district polling-station lists.
@@ -514,7 +516,14 @@ def cmd_stations(
     init_db()
     with get_session() as db, _http(3) as http:
         try:
-            run = load_up_polling_stations(db, http, districts=dists, acs=ac_t, resume=resume, refresh=refresh)
+            if ocr:
+                from ..extraction.ocr.engine import ocr_available
+                ok, why = ocr_available()
+                if not ok:
+                    console.print(f"[yellow]OCR unavailable ({why}); scanned lists stay blocked[/]")
+                    ocr = False
+            run = load_up_polling_stations(db, http, districts=dists, acs=ac_t, resume=resume,
+                                           refresh=refresh, ocr=ocr)
         except LookupError as exc:
             console.print(f"[red]{exc}[/]")
             raise typer.Exit(1)

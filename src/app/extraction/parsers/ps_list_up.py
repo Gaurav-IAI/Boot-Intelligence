@@ -1,11 +1,20 @@
-"""District "List of Polling Stations" PDFs published for Uttar Pradesh (SIR 2026 draft).
+"""District "List of Polling Stations" PDFs published for Uttar Pradesh (SIR 2026).
 
-Each district election office publishes one PDF per assembly constituency
-(Annexure-1): a ten-column table whose columns are numbered 1..10 under the
+Each district election office publishes one PDF per assembly constituency. The draft lists
+(July 2026, Annexure-1) are a ten-column table whose columns are numbered 1..10 under the
 header —
 
     1 station no. | 2 locality | 3 building | 4 room area | 5 entry/exit doors |
     6 polling area | 7 for all / men / women | 8 electors | 9 max distance | 10 remarks
+
+The final lists (November 2026) are a six-column table numbered 1..6, without elector
+counts —
+
+    1 station no. | 2 location | 3 building | 4 polling-centre no. | 5 polling area |
+    6 for all / men / women
+
+Some districts drop the polling-centre number (five columns: area is column 4). The numbered
+header row decides which schema a list follows.
 
 The text layer mixes two broken Hindi encodings within one cell:
 
@@ -30,7 +39,7 @@ import pymupdf
 from . import krutidev
 
 PARSER_NAME = "ps_list_up_columns"
-PARSER_VERSION = "1.5.0"
+PARSER_VERSION = "1.7.0"     # 1.7.0: final lists (Nov 2026): 6- and 5-column schemas, attribution rules
 
 # glyph -> Devanagari, for the mis-mapped Unicode font (read off Ghaziabad 2025 pages)
 GLYPHS: dict[str, str] = {
@@ -144,8 +153,23 @@ class PsListResult:
         return len(self.rows) / (max(numbers) - min(numbers) + 1)
 
 
+# semantic label of each field, per schema (number of columns in the numbered header)
+SCHEMAS = {
+    10: dict(locality=2, building=3, area=6, electors=8, remarks=10),
+    6: dict(locality=2, building=3, area=5, electors=None, remarks=None),
+    5: dict(locality=2, building=3, area=4, electors=None, remarks=None),     # no polling-centre no.
+}
+
+
+def schema_of(labels) -> int:
+    """10 for the draft Annexure-1 header; 6 (or 5, without the polling-centre number) for the
+    final lists' header."""
+    top = max(int(x) for x in labels)
+    return 5 if top <= 5 else 6 if top <= 7 else 10
+
+
 def _column_centres(words) -> tuple[dict[int, float], float] | None:
-    """x-centres of the numbered header row 1..10 and the y below it."""
+    """x-centres of the numbered header row (1..10, or 1..6) and the y below it."""
     marks = [w for w in words if w[4].strip() in {str(i) for i in range(1, 11)}]
     best = None
     for w in marks:                          # the line with the most distinct 1..10 labels
@@ -153,7 +177,10 @@ def _column_centres(words) -> tuple[dict[int, float], float] | None:
         labels = {m[4].strip() for m in band}
         if best is None or len(labels) > len(best[1]):
             best = (band, labels)
-    if best is None or len(best[1]) < 8:
+    if best is None:
+        return None
+    short = schema_of(best[1]) < 10
+    if len(best[1]) < (4 if short else 8) or (short and not {"1", "2", "3"} <= best[1]):
         return None
     chosen: dict[int, tuple] = {}
     for m in sorted(best[0], key=lambda m: m[1]):      # the topmost word per label
@@ -197,14 +224,14 @@ def _dedupe(words) -> list:
     return kept
 
 
-def _fill_labels(labels: dict[int, int], columns: int | None) -> dict[int, int]:
-    """Complete a header whose numbers were not all found. On the standard ten-column grid
-    where every found label sits in its own column, the missing ones do too; otherwise a
-    missing label follows the label before it."""
-    if columns == 10 and all(c == n for n, c in labels.items()):
-        return {n: n for n in range(1, 11)}
+def _fill_labels(labels: dict[int, int], columns: int | None, schema: int = 10) -> dict[int, int]:
+    """Complete a header whose numbers were not all found. On the standard grid (as many
+    columns as the schema) where every found label sits in its own column, the missing ones do
+    too; otherwise a missing label follows the label before it."""
+    if columns == schema and all(c == n for n, c in labels.items()):
+        return {n: n for n in range(1, schema + 1)}
     out = dict(labels)
-    for n in range(2, 11):
+    for n in range(2, schema + 1):
         if n not in out and n - 1 in out and out[n - 1] + 1 not in out.values():
             out[n] = out[n - 1] + 1
     return out
@@ -223,7 +250,7 @@ def parse_ps_list_up(path: Path, ac_number: int | None = None) -> PsListResult:
     positions, decide which cell is which."""
     res = PsListResult(ac_number=ac_number)
     found: dict[int, list[PsRow]] = {}
-    layout: tuple[list[float], dict[int, int]] | None = None     # (grid, label -> column)
+    layout: tuple[list[float], dict[int, int], int] | None = None    # (grid, label -> column, schema)
     printed_total: int | None = None
     with pymupdf.open(path) as doc:
         res.page_count = doc.page_count
@@ -235,7 +262,8 @@ def parse_ps_list_up(path: Path, ac_number: int | None = None) -> PsListResult:
                 printed_total = int(m.group(1))
             vlines, hlines = _rules(page)
             head = _column_centres(words)
-            ruled = len(vlines) >= 11
+            schema = schema_of(head[0]) if head is not None else (layout[2] if layout else 10)
+            ruled = len(vlines) >= schema + 1
             if ruled:
                 bounds = vlines[1:-1]
             elif head is not None:
@@ -250,9 +278,9 @@ def parse_ps_list_up(path: Path, ac_number: int | None = None) -> PsListResult:
             if head is not None:
                 centres, head_y = head
                 labels = _fill_labels({n: sum(x > b for b in bounds) + 1 for n, x in centres.items()},
-                                      len(vlines) - 1 if ruled else None)
+                                      len(vlines) - 1 if ruled else None, schema)
                 if ruled:
-                    layout = (vlines, labels)
+                    layout = (vlines, labels, schema)
             elif layout is not None and len(vlines) >= 3 and _fits_grid(vlines, layout[0]):
                 labels, head_y = layout[1], -1.0          # continuation page: same grid, no header
                 bounds = layout[0][1:-1]
@@ -283,11 +311,13 @@ def parse_ps_list_up(path: Path, ac_number: int | None = None) -> PsListResult:
                     ws = sorted(cells.get(c, []), key=lambda w: (round(w[1] / 3), w[0])) if c else []
                     return " ".join(w[4] for w in ws)
 
-                loc, c1 = decode(text(2), font)
-                bld, c2 = decode(text(3), font)
-                area, c3 = decode(text(6), font)
-                rem, _ = decode(text(10), font)
-                digits = [int(t) for t in text(8).split() if t.isdigit() and 50 <= int(t) <= 3000]
+                fields = SCHEMAS[schema]
+                loc, c1 = decode(text(fields["locality"]), font)
+                bld, c2 = decode(text(fields["building"]), font)
+                area, c3 = decode(text(fields["area"]), font)
+                rem, _ = decode(text(fields["remarks"]), font) if fields["remarks"] else ("", 1.0)
+                digits = ([int(t) for t in text(fields["electors"]).split() if t.isdigit() and 50 <= int(t) <= 3000]
+                          if fields["electors"] else [])
                 found.setdefault(number, []).append(PsRow(
                     number=number, locality=loc or None, building=bld or None, area=area or None,
                     electors=digits[-1] if digits else None, remarks=rem or None, page=pno,
