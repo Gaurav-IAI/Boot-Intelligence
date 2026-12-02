@@ -87,6 +87,7 @@ class UpForm20Client:
 
     def __init__(self, http: HttpClient) -> None:
         self.http = http
+        self.dropped: list[Form20Entry] = []    # links refused by `link_matches_year` in the last list_acs
 
     def _postback(self, html: str, target: str, fields: dict[str, str], argument: str = "") -> str:
         form = _hidden_fields(BeautifulSoup(html, "lxml"))
@@ -129,9 +130,40 @@ class UpForm20Client:
                 raise LookupError(f"district(s) {sorted(unknown)} not in the UP {year} list")
             names = [n for n in names if n.casefold() in wanted]
         out: list[Form20Entry] = []
+        self.dropped = []
         for name in names:
-            out += [e for e in self._district_links(page, year, name) if link_matches_year(e.url, year)]
+            links = self._district_links(page, year, name)
+            kept = [e for e in links if link_matches_year(e.url, year)]
+            for e in links:
+                if link_matches_year(e.url, year):
+                    continue
+                self.dropped.append(e)
+                rebuilt = rebuild_from_sibling(e, kept)
+                if rebuilt is not None:
+                    kept.append(rebuilt)
+            out += kept
         return out
+
+
+REBUILT_MARK = " [link rebuilt from the year's own folder]"
+
+
+def rebuild_from_sibling(entry: Form20Entry, siblings: list[Form20Entry]) -> Form20Entry | None:
+    """The year's own link for a constituency the buggy pager lists only with another year's
+    file: a sibling link from the same district grid for the requested year with its AC number
+    swapped ("Form20_22/AC263.xlsx" -> "Form20_22/AC264.xlsx"). The file must then exist and
+    pass the same gate as any other; the label says the link was rebuilt."""
+    if entry.ac_number is None:
+        return None
+    for s in siblings:
+        if s.ac_number is None:
+            continue
+        head, _, name = s.url.rpartition("/")
+        m = re.fullmatch(rf"(\D*)0*{s.ac_number}(\.xlsx?)", name, flags=re.I)
+        if m:
+            return Form20Entry(ac_number=entry.ac_number, ac_label=entry.ac_label + REBUILT_MARK,
+                               url=f"{head}/{m.group(1)}{entry.ac_number}{m.group(2)}")
+    return None
 
 
 def link_matches_year(url: str, year: int) -> bool:

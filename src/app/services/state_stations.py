@@ -112,8 +112,8 @@ def _read(entry, stored) -> tuple[object | None, str]:
     counts_absent = with_electors <= 0.05 * n
     if (n < 10 or parsed.serial_coverage < MIN_COVERAGE or headless
             or not (with_electors >= MIN_ELECTOR_SHARE * n or counts_absent)):
-        return parsed, (f"layout: {n} stations, {parsed.serial_coverage:.0%} coverage, {with_electors} with "
-                        f"electors, {headless} page(s) without a header")
+        return parsed, (f"layout stations={n} coverage={parsed.serial_coverage:.0%} "
+                        f"electors={with_electors} headless={headless}")
     if counts_absent:
         for r in parsed.rows:
             r.electors = None
@@ -131,7 +131,7 @@ def ingest_ac(db: Session, http: HttpClient, run: StationsRun, district: str, ac
         db.commit()
         if status != "stored":
             run.warnings.append(f"{district} AC{ac_number}: {detail}")
-            run.blocked_by[note.split(":", 1)[-1] if note else status] += 1
+            run.blocked_by[note.split(":", 1)[-1].split()[0] if note else status] += 1
         return status
 
     ac = state_ac(db, UP, ac_number)
@@ -159,7 +159,10 @@ def ingest_ac(db: Session, http: HttpClient, run: StationsRun, district: str, ac
             return outcome("blocked", "scanned PDF; OCR required", "blocked:scanned", entries[0].url)
         if reasons and all(r.startswith("download failed") for r in reasons):
             return outcome("failed", "; ".join(reasons), None, entries[0].url)
-        return outcome("blocked", "list not read reliably: " + "; ".join(reasons), "blocked:layout", entries[0].url)
+        # the first layout reason is kept in the note, so the data says why a list was refused
+        why = next((r for r in reasons if r.startswith("layout ")), "layout").removeprefix("layout").strip()
+        return outcome("blocked", "list not read reliably: " + "; ".join(reasons),
+                       f"blocked:layout {why}".strip(), entries[0].url)
 
     _, entry, parsed = best
     for r in parsed.rows:
@@ -189,6 +192,19 @@ def ingest_ac(db: Session, http: HttpClient, run: StationsRun, district: str, ac
     return outcome("stored", f"{n} stations", f"stored stations={n}", entry.url)
 
 
+def _record_district(db: Session, district: str, client: UpPsListClient, *, ok: bool, status: str) -> None:
+    """A district-level outcome (no AC number), so a district that yields nothing is visible in
+    the data and not only in one run's console output. Not counted as done: it is retried."""
+    try:
+        url = client.page(district)[0]
+    except LookupError:
+        url = ""
+    repo.record_fetch(db, source=SOURCE_UP_PS_LIST, url=url, ok=ok,
+                      note=f"ps-list-up parser={PARSER_NAME}/{PARSER_VERSION} district={_slug(district)} "
+                           f"status={status}")
+    db.commit()
+
+
 def load_up_polling_stations(db: Session, http: HttpClient, *, districts: list[str] | None = None,
                              acs: tuple[int, ...] | None = None, resume: bool = True,
                              refresh: bool = False) -> StationsRun:
@@ -208,11 +224,13 @@ def load_up_polling_stations(db: Session, http: HttpClient, *, districts: list[s
         except Exception as exc:
             run.tally["failed"] += 1
             run.warnings.append(f"{district} page: {str(exc)[:200]}")
+            _record_district(db, district, client, ok=False, status="failed:page")
             continue
         if not entries:
             run.tally["blocked"] += 1
             run.blocked_by["no-lists"] += 1
             run.warnings.append(f"{district}: no polling-station PDFs recognised on {client.page(district)[0]}")
+            _record_district(db, district, client, ok=False, status="blocked:no-lists")
             continue
         by_ac: dict[int, list] = {}
         for e in entries:

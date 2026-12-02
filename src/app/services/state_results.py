@@ -22,13 +22,13 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..database import repositories as repo
-from ..database.models import AssemblyConstituency, District, SourceFetch, State
+from ..database.models import AssemblyConstituency, District, Election, ElectionResult, SourceFetch, State
 from ..extraction.parsers.form20_up_xls import PARSER_NAME as UP_PARSER
 from ..extraction.parsers.form20_up_xls import PARSER_VERSION as UP_PARSER_VERSION
 from ..extraction.parsers.form20_up_xls import parse_form20_up
 from ..extraction.pdf.downloader import download_file
 from ..http_client import XLS_MAGIC, XLSX_MAGIC, HttpClient
-from ..sources.ceo_uttar_pradesh.client import SOURCE_UP_FORM20, UpForm20Client
+from ..sources.ceo_uttar_pradesh.client import REBUILT_MARK, SOURCE_UP_FORM20, UpForm20Client
 from ..states import spec
 
 log = logging.getLogger(__name__)
@@ -38,6 +38,9 @@ FORM20_MIN_BOOTHS = 10          # same gate as the Uttarakhand pipeline
 FORM20_MIN_SUM_CHECK = 0.9
 FORM20_MIN_COVERAGE = 0.9
 FORM20_MIN_DISTINCT = 0.75     # distinct booth numbers per row (auxiliary stations repeat a few)
+# A UP constituency has 200+ polling stations; a reading of fewer than this is one counting
+# round's sheet or a summary table, never the constituency's Form 20.
+FORM20_MIN_BOOTHS_UP = 100
 
 UP = "Uttar Pradesh"
 TG = "Telangana"
@@ -106,6 +109,11 @@ def ingest_up(db: Session, http: HttpClient, run: ResultsRun, *, code: str, year
         if note_status:
             repo.record_fetch(db, source=SOURCE_UP_FORM20, url=entry.url, ok=status == "stored",
                               note=prefix + f"status={note_status}")
+        if status == "blocked":
+            # rows an earlier parser version stored for a sheet this version refuses are withdrawn
+            gone = _withdraw(db, year, ac_number)
+            if gone:
+                detail += f"; {gone} row(s) stored by an earlier parser version removed"
         db.commit()
         if status != "stored":
             run.warnings.append(f"{UP} {year} AC{ac_number}: {detail}")
@@ -128,6 +136,10 @@ def ingest_up(db: Session, http: HttpClient, run: ResultsRun, *, code: str, year
         return outcome("blocked", f"workbook cannot be opened: {str(exc)[:120]}",
                        note_status="blocked:unreadable")
     n = len(parsed.booths)
+    if 0 < n < FORM20_MIN_BOOTHS_UP:
+        return outcome("blocked", f"only {n} booths read (sheet {parsed.layout.get('sheet')!r}): a counting "
+                       "round or summary table, not the constituency's Form 20; nothing stored",
+                       note_status="blocked:partial")
     if (n < FORM20_MIN_BOOTHS or parsed.sum_check_rate < FORM20_MIN_SUM_CHECK
             or parsed.serial_coverage < FORM20_MIN_COVERAGE or parsed.distinct_share < FORM20_MIN_DISTINCT):
         return outcome("blocked",
@@ -159,10 +171,49 @@ def ingest_up(db: Session, http: HttpClient, run: ResultsRun, *, code: str, year
     if ac_row is None:
         run.warnings.append(f"{UP} {year} AC{ac_number}: no unique current AC {ac_number} in {UP}; "
                             "rows stored unlinked")
+    if REBUILT_MARK in (entry.ac_label or ""):
+        run.warnings.append(f"{UP} {year} AC{ac_number}: the year's grid lists another year's file; "
+                            f"read from the year's own folder instead ({entry.url})")
     run.booths += n
     run.verified_rows += parsed.booths_with_matching_sum
     return outcome("stored", f"{n} booths", note_status=f"stored booths={n}")
 
+
+
+def _withdraw(db: Session, year: int, ac_number: int) -> int:
+    """Delete this constituency-year's UP Form 20 rows, if any; returns how many."""
+    election = (db.query(Election).filter(Election.state == UP, Election.election_year == year,
+                                          Election.election_type == "VIDHAN_SABHA").first())
+    if election is None:
+        return 0
+    return (db.query(ElectionResult)
+            .filter(ElectionResult.election_id == election.id, ElectionResult.ac_number == ac_number,
+                    ElectionResult.source == SOURCE_UP_FORM20)
+            .delete(synchronize_session=False))
+
+
+def _record_unlisted(db: Session, run: ResultsRun, code: str, year: int, entries: list, dropped: list,
+                     acs: tuple[int, ...] | None, done: dict, refresh: bool) -> None:
+    """A current AC with no usable link in the year's grid is recorded as blocked:unlisted, so
+    it is visible in the data instead of silently absent (the grid's pager serves another
+    year's files on its later pages)."""
+    listed = {e.ac_number for e in entries}
+    current = {n for (n,) in db.query(AssemblyConstituency.ac_number)
+               .join(District, AssemblyConstituency.district_id == District.id)
+               .join(State, District.state_id == State.id)
+               .filter(State.state_name == UP, AssemblyConstituency.delimitation == DELIM_CURRENT)}
+    for n in sorted(current - listed):
+        if acs and n not in acs:
+            continue
+        other = [e.url for e in dropped if e.ac_number == n]
+        why = (f"the grid links only another year's file ({other[0]})" if other
+               else "no link in the year's grid")
+        run.warnings.append(f"{UP} {year} AC{n}: {why}; nothing stored")
+        if refresh or (year, n) not in done:
+            repo.record_fetch(db, source=SOURCE_UP_FORM20, url=other[0] if other else FORM20_SOURCE_URLS[UP],
+                              ok=False, note=note_prefix(UP_PARSER, UP_PARSER_VERSION, code, year, n)
+                              + "status=blocked:unlisted")
+    db.commit()
 
 
 def load_state_results(db: Session, http: HttpClient, state_name: str, *,
@@ -191,6 +242,8 @@ def load_state_results(db: Session, http: HttpClient, state_name: str, *,
                 run.tally["failed"] += 1
                 run.warnings.append(f"{UP} {year} index: {str(exc)[:200]}")
                 continue
+            if not districts:
+                _record_unlisted(db, run, code, year, entries, client.dropped, acs, done, refresh)
             for entry in sorted(entries, key=lambda e: e.ac_number or 0):
                 if entry.ac_number is None or (acs and entry.ac_number not in acs):
                     continue

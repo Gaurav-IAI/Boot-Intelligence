@@ -520,6 +520,13 @@ def cmd_stations(
             raise typer.Exit(1)
     for w in run.warnings[:40]:
         console.print(f"[yellow]warning:[/] {w}")
+    if run.warnings:
+        review = settings.processed_dir / "review"
+        review.mkdir(parents=True, exist_ok=True)
+        log_path = review / "stations_uttar_pradesh_warnings.txt"
+        log_path.write_text("\n".join(run.warnings) + "\n", encoding="utf-8")
+        more = f"{len(run.warnings) - 40} more; " if len(run.warnings) > 40 else ""
+        console.print(f"[yellow]… {more}all {len(run.warnings)} warnings in {log_path}[/]")
     console.print(f"\n[bold]{run.summary()}[/]")
     if run.tally["failed"]:
         raise typer.Exit(1)
