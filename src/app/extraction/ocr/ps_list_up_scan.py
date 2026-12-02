@@ -1,24 +1,31 @@
-"""Read scanned Uttar Pradesh polling-station lists (Annexure-1) by OCR.
+"""Read scanned Uttar Pradesh polling-station lists by OCR.
 
-About half of UP's district lists are page scans, often printed sideways. The table is the
-same Annexure-1 the text lists use (see parsers/ps_list_up.py):
+Many UP district lists are page scans, some printed sideways. The tables are the ones the text
+lists use (see parsers/ps_list_up.py): the draft lists' ten-column Annexure-1 (with elector
+counts), or the final lists' five or six columns (no counts) —
 
-    1 station no. | 2 locality | 3 building | 4 room area | 5 doors | 6 polling area |
-    7 voters (all/men/women) | 8 electors | 9 max distance | 10 remarks
+    draft: 1 station no. | 2 locality | 3 building | 4 room area | 5 doors | 6 polling area |
+           7 voters (all/men/women) | 8 electors | 9 max distance | 10 remarks
+    final: station no. | location | [polling-centre no.] | building | polling area | voters
+           (the centre number, where printed, sits before or after the building)
 
-Each page is read geometrically:
+Each list is read geometrically:
 
-  * orientation from Tesseract's OSD (sideways pages are turned upright), then skew from the
-    angle that sharpens the horizontal projection most;
-  * the table's ruled lines are found from projections; a page whose rules do not give the
-    ten Annexure-1 columns is skipped and reported, never guessed;
-  * the page is OCR'd once (rules whitened) and every word is put in the cell its centre falls
-    in; a number cell that does not read as a number is read again on its own, digits only.
+  * orientation from Tesseract's OSD (the list's majority decides where OSD cannot tell), then
+    the skew that sharpens the horizontal projection most;
+  * the ruled grid from projections: vertical rules by prominence over their neighbourhood (faint
+    rules stand out where an absolute level would not); the column count most pages agree on
+    (5, 6 or 10) and their median rules become the list's template, shifted onto pages where
+    some rules were not found; a page the template does not fit is skipped and reported;
+  * which column is which from the header captions ("भवन" = building, "क्षेत्र" = polling area,
+    "परिक्षेत्र"/"स्थान" = location, "कुल संख्या" = electors), else the usual order for that count;
+  * text columns are OCR'd as one strip per page, words going to the row band they sit in;
+    station numbers and elector counts are read cell by cell, digits only.
 
-OCR is evidence, not a record. Station numbers that do not fit the running sequence are
-dropped (see `assign_serials`), elector counts outside 50..3000 are withheld, and every row
-carries its OCR confidence. Rows stored from here are marked extraction_method="ocr" and are
-never shown as Verified.
+OCR is evidence, not a record. Station numbers that do not fit the running sequence are dropped
+(see `assign_serials`), elector counts outside 50..3000 are withheld, and every row carries its
+OCR confidence. Rows stored from here are marked extraction_method="ocr" and are never shown as
+Verified.
 """
 from __future__ import annotations
 
@@ -26,6 +33,7 @@ import io
 import os
 import re
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,34 +43,31 @@ import pymupdf
 
 from ..parsers.ps_list_up import PsRow
 from .engine import _tesseract_cmd, ocr_available, tesseract_config
+from .ps_list_scan import assign_serials
 
 # many Tesseract processes run side by side: one thread each is faster overall
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
-from .ps_list_scan import assign_serials
 
 PARSER_NAME = "ps_list_up_scan_ocr"
-PARSER_VERSION = "1.0.0"
+PARSER_VERSION = "1.1.0"
 DPI = 300
 OSD_DPI = 150
-COLUMNS = 10                      # Annexure-1
-COL_STATION, COL_LOCALITY, COL_BUILDING, COL_AREA, COL_ELECTORS = 0, 1, 2, 5, 7
+COLUMN_COUNTS = (10, 6, 5)
+# the usual column of each field (0-based) when the header captions cannot be read
+DEFAULT_ROLES = {
+    10: dict(station=0, locality=1, building=2, area=5, electors=7),
+    6: dict(station=0, locality=1, building=3, area=4, electors=None),
+    5: dict(station=0, locality=1, building=2, area=3, electors=None),
+}
 MIN_ELECTORS, MAX_ELECTORS = 50, 3000
+MIN_COLUMN_WIDTH = 80      # px at DPI: the narrowest column is wider than this
+THRESHOLDS = (0.5, 0.4, 0.3, 0.25, 0.2, 0.15)
+A4_LONG_SIDE = 842.0       # points
 _DEV = str.maketrans("०१२३४५६७८९", "0123456789")
 _DARK = 170
+_CAPTION = re.compile(r"भवन|परिक्षेत्र|मतदान\s*क्षेत्र|मतदाताओं|संख्या|क्रम")
 # PyMuPDF is not thread-safe: pages are loaded and rendered one at a time (cheap next to OCR)
 _MUPDF = threading.Lock()
-
-
-A4_LONG_SIDE = 842.0       # points
-
-
-def _png(doc: pymupdf.Document, pno: int, dpi: int) -> bytes:
-    """The page rendered as if it were A4 at `dpi`: scans are stored at many page sizes (an
-    A4 sheet scanned as a 1720 x 2249 pt page), and the geometry expects A4-like pixel sizes."""
-    with _MUPDF:
-        page = doc.load_page(pno)
-        scale = A4_LONG_SIDE / max(page.rect.width, page.rect.height)
-        return page.get_pixmap(dpi=max(36, round(dpi * scale))).tobytes("png")
 
 
 @dataclass
@@ -81,6 +86,9 @@ class ScanResult:
     pages: list[ScanPage] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     serial_coverage: float = 0.0
+    columns: int = 0
+    roles: dict = field(default_factory=dict)
+    printed_total: int | None = None
 
     @property
     def pages_read(self) -> int:
@@ -88,8 +96,17 @@ class ScanResult:
 
 
 # --------------------------------------------------------------------------
-# geometry
+# rendering and geometry
 # --------------------------------------------------------------------------
+def _png(doc: pymupdf.Document, pno: int, dpi: int) -> bytes:
+    """The page rendered as if it were A4 at `dpi`: scans are stored at many page sizes (an
+    A4 sheet scanned as a 1720 x 2249 pt page), and the geometry expects A4-like pixel sizes."""
+    with _MUPDF:
+        page = doc.load_page(pno)
+        scale = A4_LONG_SIDE / max(page.rect.width, page.rect.height)
+        return page.get_pixmap(dpi=max(36, round(dpi * scale))).tobytes("png")
+
+
 def _groups(idx: np.ndarray, gap: int) -> list[tuple[int, int]]:
     """Runs of indices no more than `gap` apart, as (first, last)."""
     out: list[list[int]] = []
@@ -101,16 +118,9 @@ def _groups(idx: np.ndarray, gap: int) -> list[tuple[int, int]]:
     return [(a, b) for a, b in out]
 
 
-def rule_positions(dark: np.ndarray, axis: int, min_share: float, span: tuple[int, int] | None = None,
-                   gap: int = 6) -> list[int]:
-    """Centres of ruled lines. axis=1: horizontal rules (rows whose dark share across the table
-    reaches `min_share`); axis=0: vertical rules (columns, measured over `span` rows)."""
-    if axis == 1:
-        prof = dark.mean(axis=1)
-    else:
-        y0, y1 = span or (0, dark.shape[0])
-        prof = dark[y0:y1].mean(axis=0)
-    prof = np.convolve(prof, np.ones(3) / 3, mode="same")
+def rule_positions(dark: np.ndarray, min_share: float, gap: int = 6) -> list[int]:
+    """Centres of horizontal ruled lines: rows whose dark share reaches `min_share`."""
+    prof = np.convolve(dark.mean(axis=1), np.ones(3) / 3, mode="same")
     return [(a + b) // 2 for a, b in _groups(np.where(prof >= min_share)[0], gap)]
 
 
@@ -146,14 +156,13 @@ def osd_rotation(img) -> int | None:
 class PageGeom:
     rotation: int | None
     skew: float
-    rows: list[int]                 # horizontal rule ys
-    profile: np.ndarray | None      # dark share per x column between the first and last rule
+    rows: list[int]                 # horizontal rule ys (DPI coordinates)
+    profile: np.ndarray | None      # dark share per x between the first and last rule
 
 
 def render(doc: pymupdf.Document, pno: int, rotation: int,
            skew: float | None = None) -> tuple[np.ndarray, float]:
-    """Page `pno` as a grayscale array at DPI, turned upright and deskewed (skew measured when
-    not given)."""
+    """Page `pno` as a grayscale array at DPI, turned upright and deskewed."""
     from PIL import Image
     img = Image.open(io.BytesIO(_png(doc, pno, DPI))).convert("L")
     if rotation:
@@ -181,7 +190,7 @@ def geometry(doc: pymupdf.Document, pno: int, rotation: int) -> PageGeom:
         img = img.rotate(skew, fillcolor=255, resample=Image.BICUBIC)
     dark = np.asarray(img) < _DARK
     k = DPI // OSD_DPI
-    ys = [y * k for y in rule_positions(dark, axis=1, min_share=0.35, gap=3)]
+    ys = [y * k for y in rule_positions(dark, min_share=0.35, gap=3)]
     profile = None
     if len(ys) >= 3:
         prof = dark[ys[0] // k:ys[-1] // k].mean(axis=0)
@@ -189,13 +198,9 @@ def geometry(doc: pymupdf.Document, pno: int, rotation: int) -> PageGeom:
     return PageGeom(rotation, skew, ys, profile)
 
 
-THRESHOLDS = (0.5, 0.4, 0.3, 0.25, 0.2, 0.15)
-MIN_COLUMN_WIDTH = 80      # px at DPI: the narrowest Annexure-1 column is about twice this
-
-
 def prominence(profile: np.ndarray, window: int = 61) -> np.ndarray:
     """How far each x stands above its neighbourhood: a ruled line is a narrow peak, a column of
-    text a broad plateau, so faint rules still stand out where an absolute level would not."""
+    text a broad plateau."""
     from numpy.lib.stride_tricks import sliding_window_view
     pad = window // 2
     padded = np.pad(profile, pad, mode="edge")
@@ -206,19 +211,19 @@ def peaks(profile: np.ndarray, threshold: float) -> list[int]:
     return [(a + b) // 2 for a, b in _groups(np.where(prominence(profile) >= threshold)[0], 6)]
 
 
-def clean_rules(profile: np.ndarray) -> list[int] | None:
-    """The page's 11 Annexure-1 column rules when some prominence level finds exactly them,
-    with every column at least MIN_COLUMN_WIDTH wide."""
+def clean_rules(profile: np.ndarray, counts=COLUMN_COUNTS) -> list[int] | None:
+    """The page's column rules when some prominence level finds exactly the rules of one of the
+    known tables (5, 6 or 10 columns), every column at least MIN_COLUMN_WIDTH wide."""
     for t in THRESHOLDS:
         xs = peaks(profile, t)
-        if len(xs) == COLUMNS + 1 and min(b - a for a, b in zip(xs, xs[1:])) >= MIN_COLUMN_WIDTH:
+        if len(xs) - 1 in counts and min(b - a for a, b in zip(xs, xs[1:])) >= MIN_COLUMN_WIDTH:
             return xs
     return None
 
 
 def fit_template(profile: np.ndarray, template: list[int], tol: int = 25) -> list[int] | None:
     """The list's column template shifted onto this page's rules (scans shift a little between
-    pages); None unless at least 6 of its 11 rules are found on the page."""
+    pages); None unless more than half of its rules are found on the page."""
     found = peaks(profile, min(THRESHOLDS))
     best, best_shift = 0, 0
     for f in found:
@@ -227,7 +232,7 @@ def fit_template(profile: np.ndarray, template: list[int], tol: int = 25) -> lis
             score = sum(1 for tt in template if any(abs(tt + shift - x) <= tol for x in found))
             if score > best:
                 best, best_shift = score, shift
-    if best < 6:
+    if best * 2 <= len(template):
         return None
     out = []
     for t in template:
@@ -237,18 +242,20 @@ def fit_template(profile: np.ndarray, template: list[int], tol: int = 25) -> lis
 
 
 def column_template(geoms: list[PageGeom]) -> list[int] | None:
-    """The column rules the list's clean pages agree on: their median, each page aligned on its
-    first rule."""
+    """The rules the list's clean pages agree on: the column count most of them show, then the
+    median of those pages' rules, each page aligned on its first rule."""
     clean = [xs for g in geoms if g.profile is not None and (xs := clean_rules(g.profile))]
     if not clean:
         return None
+    n = Counter(len(xs) for xs in clean).most_common(1)[0][0]
+    clean = [xs for xs in clean if len(xs) == n]
     base = int(np.median([xs[0] for xs in clean]))
     offsets = np.median([[x - xs[0] for x in xs] for xs in clean], axis=0)
     return [base + int(o) for o in offsets]
 
 
-def columns_of(xs: list[int], min_width: int = 25) -> list[tuple[int, int]]:
-    return [(a, b) for a, b in zip(xs, xs[1:]) if b - a >= min_width]
+def columns_of(xs: list[int]) -> list[tuple[int, int]]:
+    return list(zip(xs, xs[1:]))
 
 
 # --------------------------------------------------------------------------
@@ -284,22 +291,14 @@ def _digits(cell: np.ndarray) -> str:
     return ""
 
 
-def _text(cell: np.ndarray) -> tuple[str, list[float]]:
-    """A text cell (Hindi) and its word confidences."""
+def _text(cell: np.ndarray) -> str:
+    """A text cell (Hindi), plain."""
     import pytesseract
     from PIL import Image
     if _blank(cell):
-        return "", []
-    data = pytesseract.image_to_data(Image.fromarray(np.pad(cell, 20, constant_values=255)), lang="hin",
-                                     config=(tesseract_config() + " --psm 6").strip(),
-                                     output_type=pytesseract.Output.DICT)
-    words, confs = [], []
-    for t, c in zip(data["text"], data["conf"]):
-        t = t.strip()
-        if t and float(c) >= 0:
-            words.append(t)
-            confs.append(float(c))
-    return " ".join(words), confs
+        return ""
+    img = Image.fromarray(np.pad(cell, 20, constant_values=255))
+    return " ".join(pytesseract.image_to_string(img, lang="hin", config=(tesseract_config() + " --psm 6").strip()).split())
 
 
 def read_number(text: str) -> int | None:
@@ -307,30 +306,8 @@ def read_number(text: str) -> int | None:
     return int(digits) if digits and len(digits) <= 4 else None
 
 
-def read_band(gray: np.ndarray, cols: list[tuple[int, int]], y0: int, y1: int, pno: int) -> dict | None:
-    """One table row, each cell OCR'd on its own (numbers digits-only, text in Hindi); None for a
-    caption, the column-number row or an empty band."""
-    box = lambda k: (y0, y1, cols[k][0], cols[k][1])
-    station_raw = _digits(_cell(gray, box(COL_STATION)))
-    station = read_number(station_raw)
-    building, c_building = _text(_cell(gray, box(COL_BUILDING)))
-    if station is None and (not building or _CAPTION.search(building)):
-        return None
-    if station is not None and building and re.fullmatch(r"[\d\s]*", building.translate(_DEV)):
-        return None                        # the "1 2 3 ... 10" column-number row
-    electors = read_number(_digits(_cell(gray, box(COL_ELECTORS))))
-    locality, c_locality = _text(_cell(gray, box(COL_LOCALITY)))
-    area, c_area = _text(_cell(gray, box(COL_AREA)))
-    conf = c_building + c_locality + c_area
-    return dict(
-        page=pno, band=(y0, y1), station=station, station_raw=station_raw,
-        locality=locality, building=building, area=area,
-        electors=electors if electors is not None and MIN_ELECTORS <= electors <= MAX_ELECTORS else None,
-        confidence=round(sum(conf) / len(conf) / 100, 3) if conf else 0.0)
-
-
-def _strip_words(gray: np.ndarray, col: tuple[int, int], y0: int, y1: int, numbers: bool) -> list[tuple[str, int, float]]:
-    """One column of the table OCR'd as a single image: (word, y centre on the page, confidence).
+def _strip_words(gray: np.ndarray, col: tuple[int, int], y0: int, y1: int) -> list[tuple[str, int, float]]:
+    """One text column OCR'd as a single image: (word, y centre on the page, confidence).
     Horizontal rules inside the strip are whitened so they are not read."""
     import pytesseract
     from PIL import Image
@@ -340,10 +317,8 @@ def _strip_words(gray: np.ndarray, col: tuple[int, int], y0: int, y1: int, numbe
     dark = strip < _DARK
     strip[np.convolve(dark.mean(axis=1), np.ones(3) / 3, mode="same") > 0.45, :] = 255
     strip[:, dark.mean(axis=0) > 0.5] = 255
-    cfg = "--psm 6" + (" -c tessedit_char_whitelist=0123456789" if numbers else "")
     data = pytesseract.image_to_data(Image.fromarray(np.pad(strip, ((0, 0), (20, 20)), constant_values=255)),
-                                     lang="eng" if numbers else "hin",
-                                     config=(tesseract_config() + " " + cfg).strip(),
+                                     lang="hin", config=(tesseract_config() + " --psm 6").strip(),
                                      output_type=pytesseract.Output.DICT)
     out = []
     for t, top, h, c in zip(data["text"], data["top"], data["height"], data["conf"]):
@@ -358,34 +333,69 @@ def _in_band(words, y0: int, y1: int) -> tuple[str, list[float]]:
     return " ".join(w[0] for w in hits), [w[2] for w in hits]
 
 
-def read_page(gray: np.ndarray, ys: list[int], xs: list[int], pno: int, pool=None) -> list[dict]:
-    """Every row of one page, in order. Each needed column is OCR'd once as a strip and its words
-    go to the row band they sit in; a number that does not read cleanly is read again from its
-    own cell, digits only."""
+def roles_from_captions(captions: list[str]) -> dict[str, int | None] | None:
+    """Which column is which, from the header captions OCR'd per column; None unless the
+    building column is recognised (the one caption every table carries)."""
+    roles: dict[str, int | None] = {"station": 0, "locality": None, "building": None, "area": None,
+                                    "electors": None}
+    for k, t in enumerate(captions):
+        t = t.replace(" ", "")
+        if k == 0:
+            continue
+        if "भवन" in t and roles["building"] is None:
+            roles["building"] = k
+        elif "कुल" in t and "संख्या" in t and roles["electors"] is None:
+            roles["electors"] = k
+        elif ("परिक्षेत्र" in t or "स्थान" in t or "स्थिति" in t) and roles["locality"] is None:
+            roles["locality"] = k
+        elif "क्षेत्र" in t and "फल" not in t and roles["area"] is None:     # not क्षेत्रफल (room area)
+            roles["area"] = k
+    return roles if roles["building"] is not None else None
+
+
+def header_captions(gray: np.ndarray, ys: list[int], xs: list[int]) -> list[str]:
+    """Each column's text in the header: the bands above the first row whose station cell reads
+    as a number."""
+    cols = columns_of(xs)
+    bands = [(a, b) for a, b in zip(ys, ys[1:]) if b - a >= 40]
+    head_bottom = None
+    for y0, y1 in bands[:6]:
+        if read_number(_digits(_cell(gray, (y0, y1, cols[0][0], cols[0][1])))) not in (None, 1, 2, 3):
+            break
+        cap = _text(_cell(gray, (y0, y1, cols[0][0], cols[0][1])))
+        if cap and not re.fullmatch(r"[\d\s]*", cap.translate(_DEV)):
+            head_bottom = y1
+    if head_bottom is None:
+        head_bottom = bands[0][1] if bands else ys[0]
+    return [_text(_cell(gray, (ys[0], head_bottom, a, b))) for a, b in cols]
+
+
+def read_page(gray: np.ndarray, ys: list[int], xs: list[int], roles: dict, pno: int, pool=None) -> list[dict]:
+    """Every row of one page, in order."""
     cols = columns_of(xs)
     bands = [(a, b) for a, b in zip(ys, ys[1:]) if b - a >= 40]
     if not bands:
         return []
     top, bottom = bands[0][0], bands[-1][1]
-    text_cols = (COL_BUILDING, COL_LOCALITY, COL_AREA)
+    text_roles = [r for r in ("building", "locality", "area") if roles.get(r) is not None]
     run = pool.map if pool is not None else map
-    strips = dict(zip(text_cols, run(lambda k: _strip_words(gray, cols[k], top, bottom, False), text_cols)))
+    strips = dict(zip(text_roles, run(lambda r: _strip_words(gray, cols[roles[r]], top, bottom), text_roles)))
     # numbers decide what is kept, so each is read from its own cell (more reliable than a strip)
-    jobs = [(b, k) for b in bands for k in (COL_STATION, COL_ELECTORS)]
-    digits = dict(zip(jobs, run(lambda j: _digits(_cell(gray, (j[0][0], j[0][1], cols[j[1]][0], cols[j[1]][1]))),
-                                jobs)))
+    num_roles = [r for r in ("station", "electors") if roles.get(r) is not None]
+    jobs = [(b, r) for b in bands for r in num_roles]
+    digits = dict(zip(jobs, run(lambda j: _digits(_cell(gray, (j[0][0], j[0][1], *cols[roles[j[1]]]))), jobs)))
     rows = []
     for y0, y1 in bands:
-        station_raw = digits[((y0, y1), COL_STATION)]
+        station_raw = digits[((y0, y1), "station")]
         station = read_number(station_raw)
-        building, c_building = _in_band(strips[COL_BUILDING], y0, y1)
+        building, c_building = _in_band(strips.get("building", []), y0, y1)
         if station is None and (not building or _CAPTION.search(building)):
             continue                       # caption, column-number row or an empty band
         if station is not None and building and re.fullmatch(r"[\d\s]*", building.translate(_DEV)):
-            continue                       # the "1 2 3 ... 10" column-number row
-        electors = read_number(digits[((y0, y1), COL_ELECTORS)])
-        locality, c_locality = _in_band(strips[COL_LOCALITY], y0, y1)
-        area, c_area = _in_band(strips[COL_AREA], y0, y1)
+            continue                       # the "1 2 3 ..." column-number row
+        electors = read_number(digits[((y0, y1), "electors")]) if "electors" in num_roles else None
+        locality, c_locality = _in_band(strips.get("locality", []), y0, y1)
+        area, c_area = _in_band(strips.get("area", []), y0, y1)
         conf = c_building + c_locality + c_area
         rows.append(dict(
             page=pno, band=(y0, y1), station=station, station_raw=station_raw,
@@ -395,13 +405,10 @@ def read_page(gray: np.ndarray, ys: list[int], xs: list[int], pno: int, pool=Non
     return rows
 
 
-_CAPTION = re.compile(r"भवन|परिक्षेत्र|मतदान\s*क्षेत्र|मतदाताओं|संख्या|क्रम")
-
-
-def read_scanned_up_list(path: Path, ac_number: int, *, workers: int = 12,
+def read_scanned_up_list(path: Path, ac_number: int | None = None, *, workers: int = 14,
                          max_pages: int | None = None) -> ScanResult:
-    """OCR one scanned UP polling-station list into rows (station number, locality, building,
-    polling area, electors), dropping numbers that do not fit the sequence."""
+    """OCR one scanned UP polling-station list into rows (station number, location, building,
+    polling area, electors where printed), dropping numbers that do not fit the sequence."""
     ok, reason = ocr_available()
     if not ok:
         raise RuntimeError(reason)
@@ -420,19 +427,32 @@ def read_scanned_up_list(path: Path, ac_number: int, *, workers: int = 12,
             rots = [usual if r is None else r for r in rots]
             geoms = list(pool.map(lambda p: geometry(doc, p, rots[p]), range(n)))
         template = column_template(geoms)
+        res.columns = len(template) - 1 if template else 0
         plans = []
         for p, g in enumerate(geoms):
             info = ScanPage(page=p + 1, rotation=g.rotation or 0, skew=g.skew)
             res.pages.append(info)
-            if g.profile is None:
+            if g.profile is None or template is None:
                 info.skipped = "no table found"
                 continue
-            xs = clean_rules(g.profile) or (fit_template(g.profile, template) if template else None)
+            xs = clean_rules(g.profile, counts=(res.columns,)) or fit_template(g.profile, template)
             if xs is None:
                 info.skipped = "table columns not found"
                 continue
-            info.columns = len(columns_of(xs))
+            info.columns = len(xs) - 1
             plans.append((p, g, xs, info))
+        if not plans:
+            res.warnings.append("no page with a readable table grid")
+            return res
+
+        # which column is which: the first page's header, else the usual order for the count
+        p, g, xs, _ = plans[0]
+        gray, _ = render(doc, p, g.rotation or 0, g.skew)
+        roles = roles_from_captions(header_captions(gray, g.rows, xs))
+        if roles is None:
+            roles = dict(DEFAULT_ROLES[res.columns])
+            res.warnings.append(f"header captions not read; the usual {res.columns}-column order assumed")
+        res.roles = roles
 
         # Pass 2: the cells. A few pages are rendered at a time; their rows share one pool, so the
         # Tesseract processes stay busy whatever the rows per page.
@@ -440,7 +460,7 @@ def read_scanned_up_list(path: Path, ac_number: int, *, workers: int = 12,
             def ocr(plan):
                 p, g, xs, info = plan
                 gray, _ = render(doc, p, g.rotation or 0, g.skew)
-                rows = read_page(gray, g.rows, xs, p + 1, pool=cells)
+                rows = read_page(gray, g.rows, xs, roles, p + 1, pool=cells)
                 info.rows = len(rows)
                 return rows
             for rows in pages.map(ocr, plans):
@@ -457,8 +477,8 @@ def read_scanned_up_list(path: Path, ac_number: int, *, workers: int = 12,
             dropped += 1
             continue
         row = PsRow(number=s, locality=r["locality"] or None, building=r["building"] or None,
-                    area=r["area"] or None, electors=r["electors"], remarks=None, confidence=r["confidence"],
-                    page=r["page"])
+                    area=r["area"] or None, electors=r["electors"], remarks=None,
+                    confidence=r["confidence"], page=r["page"])
         if s in by_number:            # a station printed twice (an edit pasted over a row)
             if by_number[s].electors != row.electors:
                 by_number[s].electors = None

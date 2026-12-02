@@ -1269,6 +1269,7 @@ class BoothRow:
     historical_note: str
     flags: list[Flag]
     health: Health
+    extraction_method: str | None = None    # "ocr": read from a scanned list, review only
 
     @property
     def flag_codes(self) -> str:
@@ -1319,7 +1320,8 @@ def build_booth_rows(db: Session, ac: AssemblyConstituency,
             name_local=st.polling_station_name_local, areas=st.area_description,
             edition=st.edition, source=st.source, has_roll=roll is not None,
             agg=agg, stats=bs, mapping_status=mstatus, mapping_note=mnote, mappings=mine,
-            historical_status=hstatus, historical_note=hnote, flags=flags, health=health))
+            historical_status=hstatus, historical_note=hnote, flags=flags, health=health,
+            extraction_method=st.extraction_method))
     return rows
 
 
@@ -1668,6 +1670,7 @@ class AcAvailability:
     ac: AssemblyConstituency
     district: District
     current_stations: int = 0
+    ocr_stations: int = 0               # of the current ones, read by OCR (review only)
     historical_stations: int = 0
     current_roll_records: int = 0
     historical_roll_records: int = 0
@@ -1718,7 +1721,10 @@ class AcAvailability:
         if self.is_current:
             return [
                 {"label": "Current polling stations",
-                 **({"state": "yes", "detail": f"{indian(self.current_stations)} stations (SIR-2026)"}
+                 **({"state": "partial" if self.ocr_stations else "yes",
+                     "detail": f"{indian(self.current_stations)} stations (SIR-2026)"
+                               + (f"; {indian(self.ocr_stations)} read by OCR from a scanned list, "
+                                  "review required" if self.ocr_stations else "")}
                     if self.current_stations else {"state": "no", "detail": "Not loaded yet"})},
                 {"label": "Current electoral roll",
                  **({"state": "yes", "detail": f"{indian(self.current_roll_records)} records"}
@@ -1751,6 +1757,10 @@ def _availability_counts(db: Session) -> dict[str, list]:
     return {
         "stations": db.execute(select(PollingStation.ac_id, PollingStation.edition, func.count())
                                .group_by(PollingStation.ac_id, PollingStation.edition)).all(),
+        "ocr_stations": db.execute(select(PollingStation.ac_id, func.count())
+                                   .where(PollingStation.edition == EDITION_CURRENT,
+                                          PollingStation.extraction_method == "ocr")
+                                   .group_by(PollingStation.ac_id)).all(),
         "electors": db.execute(
             select(PollingStation.ac_id, PollingStation.edition, func.count(Elector.id))
             .join(Elector, Elector.polling_station_id == PollingStation.id)
@@ -1800,6 +1810,9 @@ def all_availability(db: Session, ac_ids: list[int] | None = None,
                 avs[ac_id].current_stations += n
             else:
                 avs[ac_id].historical_stations += n
+    for ac_id, n in counts.get("ocr_stations", []):
+        if ac_id in avs:
+            avs[ac_id].ocr_stations += n
     for ac_id, ed, n in counts["electors"]:
         if ac_id in avs:
             if ed == EDITION_CURRENT:
@@ -1873,6 +1886,7 @@ def state_summary(db: Session, state_id: int | None = None) -> dict:
         "districts": len(districts), "acs_current": len(cur),
         "acs_historical": len(avs) - len(cur),
         "stations_current": sum(a.current_stations for a in avs),
+        "stations_ocr": sum(a.ocr_stations for a in avs),
         "acs_with_stations": sum(1 for a in cur if a.current_stations),
         "electors": sum(a.historical_roll_records + a.current_roll_records for a in avs),
         "mappings": len(_state_mapping_rows(db, sid)),

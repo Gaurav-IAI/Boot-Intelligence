@@ -472,6 +472,12 @@ def cmd_results(
                     console.print("Booth-level 2018 results (OCR, several hours): add --booths")
                     raise typer.Exit(0 if ac_run.stored else 1)
             else:
+                if name == "Uttar Pradesh" and not dists and not ac_t:
+                    # every constituency's result from the ECI report, beside the booth-level Form 20
+                    ac_run = load_ac_results(db, http, name, years=year_t, resume=resume)
+                    console.print(ac_run.summary())
+                    for w in ac_run.warnings[:20]:
+                        console.print(f"[yellow]warning:[/] {w}")
                 run = load_state_results(db, http, name, years=year_t, districts=dists, acs=ac_t,
                                          resume=resume, refresh=refresh)
         except LookupError as exc:
