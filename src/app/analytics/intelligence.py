@@ -855,7 +855,7 @@ def expected_column_count(counts: list[int]) -> int | None:
 
 
 def form20_row_check(columns: list[int] | None, total_valid: int | None,
-                     expected_columns: int | None = None) -> tuple[str, str]:
+                     expected_columns: int | None = None, ac_check: str | None = None) -> tuple[str, str]:
     """The one rule that decides whether a Form 20 row is verified.
 
     Recomputed from the stored vote columns on every call — the `vote_sum_matches`
@@ -863,8 +863,13 @@ def form20_row_check(columns: list[int] | None, total_valid: int | None,
     its columns sum exactly to the printed total valid votes AND it has the same
     number of vote columns as the rest of its result sheet (a blank or unread cell
     keeps the sum but shifts every later column onto the wrong candidate).
+    A sheet whose booths do not add up to the constituency's official result
+    (`ac_check` "mismatch") has no verified row.
     Returns (reliability, note): ok | check_failed | not_backfilled.
     """
+    if ac_check == "mismatch":
+        return "check_failed", ("This sheet's booths do not add up to the constituency's official result "
+                                "(Election Commission), so none of its rows are verified.")
     if columns is None:
         return "not_backfilled", "Candidate vote columns are not stored, so this row cannot be checked."
     if total_valid is None or sum(columns) != total_valid:
@@ -881,7 +886,7 @@ def form20_row_check(columns: list[int] | None, total_valid: int | None,
 
 def _result_view(r: ElectionResult, e: Election, expected_columns: int | None) -> ResultView:
     cols = json.loads(r.candidate_votes_json) if r.candidate_votes_json else None
-    rel, note = form20_row_check(cols, r.total_valid_votes, expected_columns)
+    rel, note = form20_row_check(cols, r.total_valid_votes, expected_columns, r.ac_total_check)
     return ResultView(
         id=r.id, year=e.election_year, election_type=e.election_type,
         ac_number=r.ac_number, part_number=r.part_number,
@@ -953,7 +958,7 @@ def result_checks(db: Session, state_id: int | None = None) -> list[ResultCheck]
     rows = db.execute(select(ElectionResult.id, ElectionResult.election_id, Election.election_year,
                              ElectionResult.ac_number, ElectionResult.part_number,
                              ElectionResult.candidate_votes_json, ElectionResult.total_valid_votes,
-                             ElectionResult.candidates_json.is_not(None))
+                             ElectionResult.candidates_json.is_not(None), ElectionResult.ac_total_check)
                       .join(Election, ElectionResult.election_id == Election.id)
                       .where(Election.state == _scope_state_name(db, state_id))
                       .order_by(Election.election_year, ElectionResult.ac_number,
@@ -966,7 +971,7 @@ def result_checks(db: Session, state_id: int | None = None) -> list[ResultCheck]
     expected = {k: expected_column_count(v) for k, v in counts.items()}
     out = []
     for r, c in zip(rows, cols):
-        rel, _ = form20_row_check(c, r[6], expected.get((r[1], r[3])))
+        rel, _ = form20_row_check(c, r[6], expected.get((r[1], r[3])), r[8])
         out.append(ResultCheck(id=r[0], year=r[2], ac_number=r[3], part_number=r[4], reliability=rel,
                                margin=compute_margin(c, r[6], rel == "ok"), named=bool(r[7])))
     return out

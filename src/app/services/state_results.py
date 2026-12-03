@@ -22,7 +22,12 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..database import repositories as repo
-from ..database.models import AssemblyConstituency, District, Election, ElectionResult, SourceFetch, State
+from ..database.models import (
+    AcResult, AssemblyConstituency, District, Election, ElectionResult, SourceFetch, State,
+)
+from ..extraction.parsers.form20_up_guided import PARSER_NAME as GUIDED_PARSER
+from ..extraction.parsers.form20_up_guided import PARSER_VERSION as GUIDED_VERSION
+from ..extraction.parsers.form20_up_guided import OfficialCandidate, parse_form20_guided
 from ..extraction.parsers.form20_up_xls import PARSER_NAME as UP_PARSER
 from ..extraction.parsers.form20_up_xls import PARSER_VERSION as UP_PARSER_VERSION
 from ..extraction.parsers.form20_up_xls import parse_form20_up
@@ -192,6 +197,81 @@ def _withdraw(db: Session, year: int, ac_number: int) -> int:
             .delete(synchronize_session=False))
 
 
+AC_TOTAL_TOLERANCE = 0.02
+
+
+def _official(db: Session, year: int) -> dict[int, list[OfficialCandidate]]:
+    out: dict[int, list[OfficialCandidate]] = {}
+    for r in (db.query(AcResult).join(Election, Election.id == AcResult.election_id)
+              .filter(Election.state == UP, Election.election_year == year)):
+        out.setdefault(r.ac_number, []).append(OfficialCandidate(r.candidate_name, r.party, r.general_votes or 0))
+    return out
+
+
+def _off_by(columns: list[list[int]], official: list[OfficialCandidate]) -> float:
+    """How far the three biggest vote columns are from the three biggest official totals."""
+    width = max(map(len, columns))
+    sums = sorted((sum(c[i] for c in columns if len(c) == width) for i in range(width)), reverse=True)[:3]
+    top = sorted((c.votes for c in official if not c.is_nota), reverse=True)[:3]
+    return sum(abs(a - b) for a, b in zip(sums, top)) / max(sum(top), 1)
+
+
+def check_and_repair(db: Session, run: ResultsRun, code: str, years: tuple[int, ...]) -> None:
+    """Compare every UP sheet with the official constituency result; re-read the missing and the
+    mismatching ones from the saved workbook with the official totals' help; mark what still does
+    not agree, so none of its rows is shown as verified. No network."""
+    folder = settings.raw_dir / "form20" / "up"
+    for year in years:
+        official = _official(db, year)
+        election = db.query(Election).filter(Election.state == UP, Election.election_year == year,
+                                             Election.election_type == "VIDHAN_SABHA").first()
+        if not official or election is None:
+            continue
+        for ac_number, cands in sorted(official.items()):
+            rows = db.query(ElectionResult).filter(ElectionResult.election_id == election.id,
+                                                   ElectionResult.ac_number == ac_number)
+            cols = [json.loads(v) for (v,) in rows.with_entities(ElectionResult.candidate_votes_json) if v]
+            off = _off_by(cols, cands) if cols else None
+            if off is None or off > AC_TOTAL_TOLERANCE:
+                path = next(iter(sorted(folder.glob(f"{year}_AC{ac_number}.xls*"))), None)
+                try:
+                    got = parse_form20_guided(path, ac_number, year, cands) if path else None
+                except Exception as exc:
+                    run.warnings.append(f"{UP} {year} AC{ac_number}: guided reading failed: {str(exc)[:100]}")
+                    got = None
+                if got is not None:
+                    url = db.query(SourceFetch.url).filter(SourceFetch.local_path == str(path)).limit(1).scalar()
+                    _store_guided(db, election, ac_number, got, path, url, code, year)
+                    run.tally["repaired"] += 1
+                    run.warnings.append(f"{UP} {year} AC{ac_number}: {got.warnings[-1]}")
+                    off = _off_by([b.candidate_votes for b in got.booths], cands)
+            if off is not None:
+                rows.update({ElectionResult.ac_total_check: "ok" if off <= AC_TOTAL_TOLERANCE else "mismatch"},
+                            synchronize_session=False)
+                if off > AC_TOTAL_TOLERANCE:
+                    run.tally["mismatch"] += 1
+                    run.warnings.append(f"{UP} {year} AC{ac_number}: booths differ from the official result by "
+                                        f"{off:.1%}; review required")
+        db.commit()
+
+
+def _store_guided(db: Session, election: Election, ac_number: int, got, path, url: str | None,
+                  code: str, year: int) -> None:
+    ac_row = state_ac(db, UP, ac_number)
+    candidates = json.dumps([{"name": c.name, "party": c.party} for c in got.candidates], ensure_ascii=False)
+    repo.replace_results(db, election=election, ac_number=ac_number, rows=[dict(
+        ac_id=ac_row.id if ac_row else None, part_number=b.part_number,
+        polling_station_name=b.polling_station_name, candidate_votes_json=json.dumps(b.candidate_votes),
+        vote_sum_matches=b.sum_matches_total, candidates_json=candidates,
+        total_valid_votes=b.total_valid_votes, nota_votes=b.nota_votes, source=SOURCE_UP_FORM20,
+        source_file=path.name, source_url=url, source_page=b.source_page,
+        parser_version=f"{GUIDED_PARSER}/{GUIDED_VERSION}", extraction_confidence=b.confidence)
+        for b in got.booths])
+    repo.record_fetch(db, source=SOURCE_UP_FORM20, url=url or FORM20_SOURCE_URLS[UP], ok=True,
+                      note=f"form20-guided parser={GUIDED_PARSER}/{GUIDED_VERSION} state={code} year={year} "
+                           f"ac={ac_number} status=stored booths={len(got.booths)}")
+
+
 def _record_unlisted(db: Session, run: ResultsRun, code: str, year: int, entries: list, dropped: list,
                      acs: tuple[int, ...] | None, done: dict, refresh: bool) -> None:
     """A current AC with no usable link in the year's grid is recorded as blocked:unlisted, so
@@ -258,6 +338,8 @@ def load_state_results(db: Session, http: HttpClient, state_name: str, *,
                     run.warnings.append(f"{UP} {year} AC{entry.ac_number}: {str(exc)[:200]}")
                 run.tally[status] += 1
                 log.info("%s %s AC%s -> %s", UP, year, entry.ac_number, status)
+        if not districts and not acs:
+            check_and_repair(db, run, code, years)
     elif state_name == TG:
         from .telangana_results import load_telangana
         load_telangana(db, http, run, code=code, years=years, acs=acs, resume=resume, refresh=refresh)

@@ -258,6 +258,9 @@ class ElectionResult(Base, TimestampMixin):
     # [{"name", "party"}] in the same column order, where the source prints them
     # legibly (UP Excel sheets); NULL where names are not attributable.
     candidates_json: Mapped[str | None] = mapped_column(Text)
+    # the sheet's booth sums against the constituency's official result: "ok" | "mismatch" |
+    # NULL (not compared). A mismatch keeps every row of the sheet out of "verified".
+    ac_total_check: Mapped[str | None] = mapped_column(String(16))
     source: Mapped[str] = mapped_column(String(64))
     source_file: Mapped[str | None] = mapped_column(Text)
     source_url: Mapped[str | None] = mapped_column(Text)
