@@ -42,6 +42,8 @@ OCR_READER = f"{CELLS_READER}/{CELLS_VERSION}"
 MIN_COVERAGE = 0.9
 MIN_ELECTOR_SHARE = 0.9
 MAX_CANDIDATES = 3
+# lists seen by eye to end, signed, at fewer stations than the AC's last booths suggest
+CHECKED_SIZES = {175: 286}          # Lucknow Cantt, final list of November 2026
 # the July 2026 draft. An older upload is used only where the constituency has no list at all,
 # and every station carries the month of its list.
 OLDEST_EDITION = "2026/07"
@@ -143,7 +145,7 @@ def _incomplete(db: Session, ac: AssemblyConstituency, district: str, entry, par
     if home != district or _PART.search(entry.label or ""):
         return ""
     n, first = len(parsed.rows), min(r.number for r in parsed.rows)
-    size = _known_size(db, ac)
+    size = CHECKED_SIZES.get(ac.ac_number) or _known_size(db, ac)
     if size and (n < MIN_SIZE_SHARE * size or first > 2):
         return f"partial stations={n} first={first} expected~{size}"
     return ""

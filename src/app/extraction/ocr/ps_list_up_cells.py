@@ -34,7 +34,7 @@ from . import ps_list_up_scan as scan
 from .engine import _tesseract_cmd, ocr_available, tesseract_config
 
 PARSER_NAME = "ps_list_up_cells"
-PARSER_VERSION = "1.3.0"     # 1.3.0: digit shapes learnt from the list; continuation rows; lost columns placed
+PARSER_VERSION = "1.4.0"     # 1.3.0: digit shapes learnt from the list; 1.4.0: pages turned on their own, tilted station columns
 MIN_ANCHOR_SHARE = 0.5
 
 
@@ -51,7 +51,7 @@ def page_gray(doc: pymupdf.Document, pno: int, rotation: int) -> np.ndarray:
     img = Image.open(io.BytesIO(scan._png(doc, pno, scan.DPI))).convert("L")
     if rotation:
         img = img.rotate(-rotation, expand=True, fillcolor=255)
-    skew = scan.skew_angle(np.asarray(img), limit=4.0)
+    skew = scan.skew_angle(np.asarray(img), limit=7.0)
     if skew:
         img = img.rotate(skew, fillcolor=255, resample=Image.BICUBIC)
     return np.asarray(img)
@@ -205,10 +205,13 @@ def complete_rows(stations: list, partner: list, where: tuple[int, int] | None =
             return []
         x = max(where[0], 0)
         return [(x, c[1], where[0] + where[1] - x, c[3]) for c in partner]
-    x = int(np.median([c[0] for c in stations]))
     w = int(np.median([c[2] for c in stations]))
-    have = [c for c in stations if 0.6 * w <= c[2] <= 1.6 * w]
-    added = [(x, c[1], w, c[3]) for c in partner
+    have = [c for c in stations if 0.6 * w <= c[2] <= 1.6 * w] or stations
+    # on a tilted page the column moves across as it goes down: the distance to the partner's box stays
+    beside = [c[0] - q[0] for c in have for q in partner if abs(q[1] + q[3] / 2 - c[1] - c[3] / 2) < max(c[3], q[3]) / 2]
+    offset = int(np.median(beside)) if len(beside) >= 3 else None
+    x = int(np.median([c[0] for c in have]))
+    added = [(max(c[0] + offset, 0) if offset is not None else x, c[1], w, c[3]) for c in partner
              if not any(s[1] - 8 <= c[1] + c[3] / 2 <= s[1] + s[3] + 8 or
                         c[1] - 8 <= s[1] + s[3] / 2 <= c[1] + c[3] + 8 for s in have)]
     return sorted(have + added, key=lambda c: c[1])
@@ -221,6 +224,17 @@ def sequence_score(read: list[int | None]) -> int:
     runs = sum(1 for (i, a), (j, b) in zip(got, got[1:]) if b - a == j - i and j - i <= 3)
     restarts = sum(1 for (_, a), (_, b) in zip(got, got[1:]) if b < a)
     return runs - 2 * restarts
+
+
+_BUILDING = re.compile(r"विद्यालय|वि[0०.]|प्रा[0०.]|कक्ष|क[0०.]\s*न|स्कूल|कालेज|कॉलेज|पंचायत|भवन")
+
+
+def building_column(texts: list[str], station: int) -> int | None:
+    """The column whose boxes name schools, rooms and halls; None when no column stands out."""
+    hits = [len(_BUILDING.findall(t)) if k > station else 0 for k, t in enumerate(texts)]
+    best = int(np.argmax(hits)) if hits else 0
+    second = sorted(hits)[-2] if len(hits) > 1 else 0
+    return best if hits and hits[best] >= 4 and hits[best] >= 1.5 * second else None
 
 
 def guess_roles(widths: list[float], station: int) -> dict[str, int | None]:
@@ -359,11 +373,41 @@ def number_list(raw: list[dict]) -> tuple[dict[int, PsRow], int, float]:
                 found.append(_number_rows(kept, again))
                 both = [a if a is not None else b for a, b in zip(again, read)]
                 found.append(_number_rows(kept, both))
-    return max(found, key=lambda f: f[2], default=({}, 0, 0.0))
+    if not found:
+        return {}, 0, 0.0
+    found.sort(key=lambda f: -f[2])
+    rows, anchors, score = found[0]
+    rows = dict(rows)
+    # a number the fullest reading lacks, read from the page in another one (never one by place)
+    for other, _, _ in found[1:]:
+        for number, row in other.items():
+            if number not in rows and row.remarks is None and min(rows, default=1) - 60 <= number <= max(rows, default=0) \
+                    and _fits(rows, number, row.page):
+                rows[number] = row
+                anchors += 1
+    return rows, anchors, score
+
+
+def _fits(rows: dict[int, PsRow], number: int, page: int) -> bool:
+    """The page the number was read on lies between those of its neighbours."""
+    below = max((n for n in rows if n < number), default=None)
+    above = min((n for n in rows if n > number), default=None)
+    return (below is None or rows[below].page <= page) and (above is None or page <= rows[above].page)
 
 
 def read_cells_list(path: Path, ac_number: int | None = None, *, workers: int = 14) -> scan.ScanResult:
-    """OCR one scanned list into station rows."""
+    """OCR one scanned list into station rows. A list that does not read fully is read once more
+    with the fullest layout any of its pages shows (the rest lost a column)."""
+    res = _read_layout(path, workers=workers)
+    if len(res.rows) >= 10 and res.serial_coverage >= 0.9 and res.rows[0].number <= 2:
+        return res
+    again = _read_layout(path, workers=workers, fewest=res.columns + 1)
+    if again is None or len(again.rows) <= len(res.rows):
+        return res
+    return again
+
+
+def _read_layout(path: Path, *, workers: int, fewest: int | None = None) -> scan.ScanResult | None:
     ok, reason = ocr_available()
     if not ok:
         raise RuntimeError(reason)
@@ -380,18 +424,31 @@ def read_cells_list(path: Path, ac_number: int | None = None, *, workers: int = 
         known = [r for r in rots if r is not None]
         rotation = max(set(known), key=known.count) if known else 0
 
+        rot = [rotation] * n
+
         def layout(p: int):
-            return find_columns(find_cells(page_gray(doc, p, rotation)))
+            return find_columns(find_cells(page_gray(doc, p, rot[p])))
         with ThreadPoolExecutor(3) as few:            # each page is a 9-megapixel picture
             pages = list(few.map(layout, range(n)))
         counts = Counter(len(c) for c in pages if len(c) >= 3)
         if not counts:
             res.warnings.append("no page with a readable table")
-            return res
+            return res if fewest is None else None
         # the fullest layout that enough pages show (others lost a column to a faint line)
         enough = max(2 if n > 4 else 1, 0.2 * sum(counts.values()))
         usual = max((c for c, k in counts.items() if k >= enough and c <= 12), default=counts.most_common(1)[0][0])
+        if fewest is not None:
+            usual = max((c for c in counts if usual < c <= 12), default=usual)
+            if usual < fewest:
+                return None
         res.columns = usual
+        # a page turned another way from the rest
+        for p, cols in enumerate(pages):
+            own = rots[p]
+            if len(cols) != usual and own is not None and own != rotation:
+                turned = find_columns(find_cells(page_gray(doc, p, own)))
+                if len(turned) == usual or abs(len(turned) - usual) < abs(len(cols) - usual) - 2:
+                    rot[p], pages[p] = own, turned
         full = [p for p, c in enumerate(pages) if len(c) == usual]
         middle = lambda col: float(np.median([c[0] + c[2] / 2 for c in col]))
         breadth = lambda col: float(np.median([c[2] for c in col]))
@@ -419,7 +476,7 @@ def read_cells_list(path: Path, ac_number: int | None = None, *, workers: int = 
         tried = sorted({full[len(full) * q // 4] for q in (1, 2, 3)})
         scores = []
         for p in tried:
-            gray = page_gray(doc, p, rotation)
+            gray = page_gray(doc, p, rot[p])
             scores.append([sequence_score([scan.read_number(t) for t in pool.map(
                 lambda c: scan._digits(_crop(gray, c)), pages[p][k])]) for k in range(min(4, usual - 1))])
         total = np.sum(scores, axis=0)
@@ -430,11 +487,11 @@ def read_cells_list(path: Path, ac_number: int | None = None, *, workers: int = 
             def chained(k: int) -> int:
                 boxes = []
                 for p in full[:24]:
-                    gray = page_gray(doc, p, rotation)
+                    gray = page_gray(doc, p, rot[p])
                     boxes += list(pool.map(lambda c: scan.read_number(scan._digits(_crop(gray, c))), pages[p][k]))
                 return sum(was for _, was in fill_numbers(boxes))
             station = max(close, key=chained)
-        gray = page_gray(doc, full[0], rotation)
+        gray = page_gray(doc, full[0], rot[full[0]])
         captions = [" ".join(scan._text(_crop(gray, c)) for c in col[:2]) for col in pages[full[0]]]
         roles = scan.roles_from_captions(captions)
         # "मतदान क्षेत्र" heads the area, which follows the building: before it, it is the locality
@@ -442,6 +499,14 @@ def read_cells_list(path: Path, ac_number: int | None = None, *, workers: int = 
             roles["locality"], roles["area"] = roles["area"], roles["building"] + 1
         if roles is None or roles["building"] is None or roles["building"] <= station:
             roles = (dict(scan.DEFAULT_ROLES[10]) if usual == 10 and station == 0 else guess_roles(widths, station))
+            if usual != 10:
+                p = full[len(full) // 2]
+                sample = page_gray(doc, p, rot[p])
+                named = building_column([" ".join(t for t, _ in _column_text(sample, col[:14])) if k > station else ""
+                                         for k, col in enumerate(pages[p])], station)
+                if named is not None and named != roles["building"]:
+                    roles.update(building=named, locality=named - 1 if named - 1 > station else None,
+                                 area=named + 1 if named + 1 < usual else None)
             res.warnings.append(f"header captions not read; columns taken from their shape ({usual} columns)")
         roles["station"] = station
         for r in ("locality", "area", "electors"):
@@ -458,7 +523,7 @@ def read_cells_list(path: Path, ac_number: int | None = None, *, workers: int = 
                 info.skipped = "table not found"
                 continue
             by_place, scale, left = placed[p]
-            gray = page_gray(doc, p, rotation)
+            gray = page_gray(doc, p, rot[p])
             closed = [s for c in by_place[station] for s in split_lines(gray, c)]
             real = set(closed)
             stations = complete_rows(closed, by_place[partner] if partner != station else [],
