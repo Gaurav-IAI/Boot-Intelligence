@@ -249,6 +249,38 @@ def test_only_the_newest_publication_is_tried():
     assert [edition_key(p.url) for p in picked] == ["2026/11", "2026/11", ""]
 
 
+def test_lists_older_than_the_july_draft_are_never_tried():
+    old = PsListEntry("Agra", 86, "86", "https://cdn.s3waas.gov.in/s3ab12cd34ef/uploads/2026/01/1.pdf")
+    assert candidates([old]) == []
+
+
+def test_storing_a_list_leaves_nothing_of_the_earlier_one(db):
+    ac = ss.state_ac(db, "Uttar Pradesh", 58)
+    for n in (1, 9999):          # number 1 is another station in the new list; 9999 is gone from it
+        repo.upsert_polling_station(db, ac=ac, part_number=n, edition="SIR-2026", source=ss.SOURCE_UP_PS_LIST,
+                                    source_url="https://old/list.pdf", polling_station_name="old",
+                                    part_name="old list only", elector_count=777)
+    db.commit()
+    run = ss.load_up_polling_stations(db, FakeHttp(), districts=["Ghaziabad"], acs=(58,))
+    assert run.tally["stored"] == 1
+    rows = db.query(PollingStation).filter(PollingStation.ac_id == ac.id).all()
+    assert len(rows) == 145 and not [r for r in rows if r.part_name or r.source_url == "https://old/list.pdf"]
+
+
+def test_a_partial_list_is_not_the_constituency(db):
+    from types import SimpleNamespace as N
+    ac = ss.state_ac(db, "Uttar Pradesh", 58)
+    e = repo.upsert_election(db, election_year=2022, election_type="VIDHAN_SABHA", state="Uttar Pradesh", source_url="u")
+    repo.replace_results(db, election=e, ac_number=58, rows=[dict(part_number=i, source="x") for i in range(1, 369)])
+    parsed = lambda a, b: N(rows=[N(number=i) for i in range(a, b)])
+    entry = N(label="58 Dholana")
+    assert ss._incomplete(db, ac, "Ghaziabad", entry, parsed(1, 24)).startswith("partial")
+    assert ss._incomplete(db, ac, "Ghaziabad", entry, parsed(20, 400)).startswith("partial")   # first page missing
+    assert ss._incomplete(db, ac, "Ghaziabad", entry, parsed(1, 370)) == ""
+    assert ss._incomplete(db, ac, "Ghaziabad", N(label="58 Dholana (Part)"), parsed(1, 146)) == ""
+    assert ss._incomplete(db, ac, "Hapur", entry, parsed(1, 146)) == ""
+
+
 def test_cached_lists_are_named_by_url():
     a = cache_path("Agra", 87, "https://cdn.s3waas.gov.in/s3a/uploads/2026/07/1.pdf")
     b = cache_path("Agra", 87, "https://cdn.s3waas.gov.in/s3a/uploads/2026/11/2.pdf")

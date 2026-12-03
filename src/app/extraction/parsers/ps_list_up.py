@@ -39,7 +39,7 @@ import pymupdf
 from . import krutidev
 
 PARSER_NAME = "ps_list_up_columns"
-PARSER_VERSION = "1.7.0"     # 1.7.0: final lists (Nov 2026): 6- and 5-column schemas, attribution rules
+PARSER_VERSION = "1.8.0"     # 1.8.0: lists replaced whole; old, partial and centre lists refused
 
 # glyph -> Devanagari, for the mis-mapped Unicode font (read off Ghaziabad 2025 pages)
 GLYPHS: dict[str, str] = {
@@ -263,6 +263,10 @@ def parse_ps_list_up(path: Path, ac_number: int | None = None) -> PsListResult:
             vlines, hlines = _rules(page)
             head = _column_centres(words)
             schema = schema_of(head[0]) if head is not None else (layout[2] if layout else 10)
+            if schema == 10 and len(vlines) == 9:
+                # an eight-column list of polling *centres*: column 1 is not a station number
+                res.warnings.append(f"page {pno}: column header not found (eight-column centre list)")
+                continue
             ruled = len(vlines) >= schema + 1
             if ruled:
                 bounds = vlines[1:-1]

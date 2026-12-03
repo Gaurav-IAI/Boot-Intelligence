@@ -19,15 +19,18 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..database import repositories as repo
-from ..database.models import AssemblyConstituency, District, PollingStation, SourceFetch, State
+from ..database.models import (
+    AssemblyConstituency, District, Election, ElectionResult, PollingStation, SourceFetch, State,
+)
 from ..extraction.parsers.ps_list_up import PARSER_NAME, PARSER_VERSION, parse_ps_list_up
 from ..extraction.pdf.downloader import download_pdf
 from ..http_client import HttpClient
-from ..sources.ceo_uttar_pradesh.ps_lists import SOURCE_UP_PS_LIST, UpPsListClient
+from ..sources.ceo_uttar_pradesh.ps_lists import DISTRICT_FALLBACKS, SOURCE_UP_PS_LIST, UpPsListClient
 from .state_results import UP, state_ac
 
 log = logging.getLogger(__name__)
@@ -36,6 +39,8 @@ EDITION_CURRENT = "SIR-2026"
 MIN_COVERAGE = 0.9
 MIN_ELECTOR_SHARE = 0.9
 MAX_CANDIDATES = 3
+OLDEST_EDITION = "2026/07"      # the July 2026 draft: an older upload is never the current list
+MIN_SIZE_SHARE = 0.8            # of the constituency's known size; below it a list is incomplete
 
 
 @dataclass
@@ -91,26 +96,45 @@ def _state_acs(db: Session) -> dict[int, list[str]]:
             .filter(State.state_name == UP, AssemblyConstituency.delimitation == "current")}
 
 
-def site_key(url: str | None) -> str:
-    """The publishing district's site: host, plus the S3WaaS folder (one per district) when the
-    PDFs are served from the shared S3WaaS CDN."""
-    m = re.match(r"^https?://([^/]+)/(s3[0-9a-f]{8,}/)?", url or "")
-    return (m.group(1) + "/" + (m.group(2) or "")).lower() if m else ""
-
-
-def _drop_stale(db: Session, ac: AssemblyConstituency, url: str, numbers: set[int]) -> int:
-    """Delete this AC's stations from an earlier list *of the same district site* that the new
-    list no longer carries (a final list renumbers after rationalisation). Another district's
-    part of a constituency split across districts is left alone."""
-    key = site_key(url)
+def _replace(db: Session, ac: AssemblyConstituency, district: str) -> int:
+    """Delete every station an earlier list stored for this AC, so nothing of it — an elector
+    count above all — stays attached to a number the new list gives to another station. Only
+    another district's part of the AC, stored by this parser version, is left alone."""
+    like = f"ps-list-up parser={PARSER_NAME}/{PARSER_VERSION} district=% ac={ac.ac_number} status=stored%"
+    others = {u for u, n in db.query(SourceFetch.url, SourceFetch.note).filter(SourceFetch.note.like(like))
+              if f"district={_slug(district)} " not in n}
     old = [s for s in db.query(PollingStation).filter(
                PollingStation.ac_id == ac.id, PollingStation.edition == EDITION_CURRENT,
                PollingStation.source == SOURCE_UP_PS_LIST)
-           if site_key(s.source_url) == key and s.part_number not in numbers]
+           if s.source_url not in others]
     for s in old:
         db.delete(s)
     db.flush()
     return len(old)
+
+
+_PART = re.compile(r"(?i)\bpart\b|आंशिक|भाग")
+
+
+def _known_size(db: Session, ac: AssemblyConstituency) -> int:
+    """Booths the AC had in its latest Form 20 (0 when none is stored)."""
+    counts = (db.query(func.count(ElectionResult.id)).join(Election, Election.id == ElectionResult.election_id)
+              .filter(Election.state == UP, ElectionResult.ac_number == ac.ac_number)
+              .group_by(Election.election_year).order_by(Election.election_year.desc()).all())
+    return next((n for (n,) in counts if n >= 100), 0)
+
+
+def _incomplete(db: Session, ac: AssemblyConstituency, district: str, entry, parsed) -> str:
+    """Why the list cannot be the whole constituency, else ''. A part listed by another district,
+    or labelled as a part, is not expected to be whole."""
+    home = ac.district.district_name if ac.district else None
+    if home != district or _PART.search(entry.label or ""):
+        return ""
+    n, first = len(parsed.rows), min(r.number for r in parsed.rows)
+    size = _known_size(db, ac)
+    if size and (n < MIN_SIZE_SHARE * size or first > 2):
+        return f"partial stations={n} first={first} expected~{size}"
+    return ""
 
 
 def _mostly_images(path) -> bool:
@@ -119,6 +143,16 @@ def _mostly_images(path) -> bool:
     with pymupdf.open(path) as doc:
         sparse = sum(1 for page in doc if len(page.get_text().strip()) < 100)
         return sparse * 2 > doc.page_count
+
+
+def _picture_pages(path) -> bool:
+    """True when most pages are one page-sized picture: a scan, whatever text a scanner app has
+    put behind it (that text is machine guesswork, not the list's)."""
+    import pymupdf
+    with pymupdf.open(path) as doc:
+        full = sum(1 for p in doc if any(
+            abs(pymupdf.Rect(i["bbox"]) & p.rect) > 0.6 * abs(p.rect) for i in p.get_image_info()))
+        return full * 2 > doc.page_count
 
 
 def _gate(parsed) -> str:
@@ -144,9 +178,9 @@ def _read(entry, stored, *, ocr: bool) -> tuple[object | None, str, str]:
     """(parsed list, '' or why it is refused, "text" | "ocr")."""
     if stored.is_text_pdf:
         parsed = parse_ps_list_up(stored.path, entry.ac_number)
-        if parsed.rows or not _mostly_images(stored.path):
+        if not _picture_pages(stored.path) and (parsed.rows or not _mostly_images(stored.path)):
             return parsed, _gate(parsed), "text"
-        # else: a typed cover page over scanned table pages
+        # else: scanned table pages, behind a typed cover or under a scanner's own unreadable text
     if not ocr:
         return None, "scanned", "ocr"
     from ..extraction.ocr.ps_list_up_scan import read_scanned_up_list
@@ -169,6 +203,8 @@ def edition_key(url: str) -> str:
 def candidates(entries: list) -> list:
     """The lists to try for one AC: only the newest publication when the page carries several
     (a final list beside the draft it replaced), at most MAX_CANDIDATES of them."""
+    entries = [e for e in entries if not edition_key(e.url) or edition_key(e.url) >= OLDEST_EDITION
+               or e.district in DISTRICT_FALLBACKS]
     newest = max((edition_key(e.url) for e in entries), default="")
     if newest:
         # the dated newest first; undated links (shared Drive files) only after them
@@ -221,6 +257,9 @@ def ingest_ac(db: Session, http: HttpClient, run: StationsRun, district: str, ac
         return outcome("blocked", f"no unique current AC {ac_number} in {UP}", "blocked:no-ac", entries[0].url)
     best, reasons = None, []
     tried = candidates(entries)
+    if not tried:
+        return outcome("blocked", f"only lists older than {OLDEST_EDITION} are published",
+                       "blocked:old-list", entries[0].url)
     for entry in tried:
         dest = cache_path(district, ac_number, entry.url)
         try:
@@ -235,6 +274,7 @@ def ingest_ac(db: Session, http: HttpClient, run: StationsRun, district: str, ac
         except Exception as exc:          # an unreadable PDF, an OCR failure: this candidate only
             reasons.append(f"unreadable ({str(exc)[:80]})")
             continue
+        why = why or _incomplete(db, ac, district, entry, parsed)
         if why:
             reasons.append(why)
             continue
@@ -249,17 +289,14 @@ def ingest_ac(db: Session, http: HttpClient, run: StationsRun, district: str, ac
         if reasons and all(r.startswith("download failed") for r in reasons):
             return outcome("failed", "; ".join(reasons), None, url)
         # the first reason is kept in the note, so the data says why a list was refused
-        first = next((r for r in reasons if r.startswith(("layout ", "ocr "))), "layout")
-        kind = "ocr" if first.startswith("ocr ") else "layout"
-        why = first.removeprefix("ocr ").removeprefix("layout").strip()
+        first = next((r for r in reasons if r.startswith(("layout ", "ocr ", "partial "))), "layout")
+        kind = first.split()[0]
+        why = first.removeprefix("ocr ").removeprefix("layout").removeprefix("partial").strip()
         return outcome("blocked", "list not read reliably: " + "; ".join(reasons),
                        f"blocked:{kind} {why}".strip(), url)
 
     _, entry, parsed, method = best
-    stale = _drop_stale(db, ac, entry.url, {r.number for r in parsed.rows})
-    if stale:
-        run.warnings.append(f"{district} AC{ac_number}: {stale} station(s) from an earlier list of this "
-                            "district no longer listed; removed")
+    _replace(db, ac, district)
     for r in parsed.rows:
         repo.upsert_polling_station(
             db, ac=ac, part_number=r.number, edition=EDITION_CURRENT, source=SOURCE_UP_PS_LIST,

@@ -132,7 +132,7 @@ class TestVoteColumns:
         rows = _english(55, _votes(30, 5, seed=6), label_last=False)
         r = parse_form20_up(_save(tmp_path, {"55-ok": rows}), 55, 2017)
         assert r.candidate_column_count == 5 and r.booths_with_matching_sum == 30
-        assert any("without its 'Votes Secured' label" in w for w in r.warnings)
+        # (a plain reading that does not need the missing label is preferred when it ties)
 
 
 def _structural(rows_votes, *, lead: list, name_first=False):

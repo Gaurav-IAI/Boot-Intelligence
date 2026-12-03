@@ -155,6 +155,11 @@ def _decrypt_default(path: Path) -> bytes:
     return out.getvalue()
 
 
+def _adjusted(r: UpForm20Result) -> bool:
+    return any(k in w for w in r.warnings for k in ("turnout total", "without its 'Votes Secured'",
+                                                    "no polling-station names"))
+
+
 def parse_form20_up(path: Path, ac_number: int, year: int | None = None) -> UpForm20Result:
     """Parse one AC's results from a UP Form 20 workbook.
 
@@ -181,7 +186,9 @@ def parse_form20_up(path: Path, ac_number: int, year: int | None = None) -> UpFo
         tries.append(_parse_generic(sheet, ac_number, fresh("structural", sheet)))
     # a reading whose booth numbers repeat heavily is some other table (candidates x rounds)
     kept = [r for r in tries if r.distinct_share >= MIN_DISTINCT_SHARE]
-    best = max(kept, key=lambda r: (r.booths_with_matching_sum, len(r.booths)), default=None)
+    # a reading that had to be adjusted (turnout as the total, an unlabelled block, no names)
+    # never displaces an equally good plain one
+    best = max(kept, key=lambda r: (r.booths_with_matching_sum, len(r.booths), not _adjusted(r)), default=None)
     if best is None or not best.booths:
         res = UpForm20Result(ac_number=ac_number, election_year=year or 0)
         res.warnings.append(f"no readable sheet for AC {ac_number} in {path.name} "
