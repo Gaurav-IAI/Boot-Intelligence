@@ -17,7 +17,7 @@ import hashlib
 import logging
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -42,6 +42,11 @@ OCR_READER = f"{CELLS_READER}/{CELLS_VERSION}"
 MIN_COVERAGE = 0.9
 MIN_ELECTOR_SHARE = 0.9
 MAX_CANDIDATES = 3
+# one PDF with the lists of several constituencies: the pages (first, last) of each
+COMBINED_LISTS = {
+    "https://cdn.s3waas.gov.in/s3f0935e4cd5920aa6c7c996a5ee53a70f/uploads/2026/11/17954416655803.pdf":
+        {226: (1, 16), 227: (17, 31)},                # Lalitpur, final list of November 2026
+}
 # lists seen by eye to end, signed, at fewer stations than the AC's last booths suggest
 CHECKED_SIZES = {175: 286}          # Lucknow Cantt, final list of November 2026
 # the July 2026 draft. An older upload is used only where the constituency has no list at all,
@@ -200,14 +205,30 @@ def _read(entry, stored, *, ocr: bool) -> tuple[object | None, str, str]:
     return _read_picture(entry, stored)
 
 
+def own_pages(entry, path):
+    """The list's PDF, or the part of it that is this constituency's when several share one file."""
+    pages = COMBINED_LISTS.get(entry.url, {}).get(entry.ac_number)
+    if pages is None:
+        return path
+    import pymupdf
+    cut = settings.processed_dir / "ps_list" / f"{path.stem}_p{pages[0]}-{pages[1]}.pdf"
+    if not cut.exists():
+        cut.parent.mkdir(parents=True, exist_ok=True)
+        with pymupdf.open(path) as doc, pymupdf.open() as part:
+            part.insert_pdf(doc, from_page=pages[0] - 1, to_page=pages[1] - 1)
+            part.save(cut, no_new_id=True)
+    return cut
+
+
 def _read_picture(entry, stored) -> tuple[object, str, str]:
     """The list read by OCR from its page pictures (any PDF has them)."""
     from ..extraction.ocr.ps_list_up_cells import opencv_available, read_cells_cached
+    path = own_pages(entry, stored.path)
     if opencv_available():
-        parsed = read_cells_cached(stored.path, entry.ac_number)
+        parsed = read_cells_cached(path, entry.ac_number)
     else:
         from ..extraction.ocr.ps_list_up_scan import read_scanned_up_list
-        parsed = read_scanned_up_list(stored.path, entry.ac_number)
+        parsed = read_scanned_up_list(path, entry.ac_number)
     parsed.printed_total = None
     # OCR counts read on only some rows are withheld; the stations themselves do not depend on them
     if sum(r.electors is not None for r in parsed.rows) < MIN_ELECTOR_SHARE * len(parsed.rows):
@@ -415,6 +436,8 @@ def load_up_polling_stations(db: Session, http: HttpClient, *, districts: list[s
         by_ac: dict[int, list] = {}
         for e in entries:
             by_ac.setdefault(e.ac_number, []).append(e)
+            for other in set(COMBINED_LISTS.get(e.url, {})) - {e.ac_number}:
+                by_ac.setdefault(other, []).append(replace(e, ac_number=other))
         # the district's ACs its page gives no list for: recorded (not as done, so a later run
         # looks again) and reported, never silently absent
         for number in sorted(_district_acs(db, district) - set(by_ac)):

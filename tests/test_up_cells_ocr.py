@@ -58,3 +58,51 @@ def test_several_areas_belong_to_one_station():
     areas = [(0, 100, 50, 30), (0, 130, 50, 30), (0, 160, 50, 30)]
     assert m._beside(areas, (0, 100, 40, 60)) == areas[:2]
     assert m._beside([(0, 0, 50, 400)], (0, 100, 40, 60)) == [(0, 0, 50, 400)]      # merged over several rows
+
+
+def _glyph(d: int):
+    v = np.zeros(10, np.float32)
+    v[d] = 1
+    return v
+
+
+def _shapes():
+    from app.extraction.ocr import digit_shapes
+    return digit_shapes.Shapes([(_glyph(d), d) for d in range(10) for _ in range(8)])
+
+
+def test_gap_rows_get_only_numbers_their_digits_show():
+    boxes = [[_glyph(int(c)) for c in str(n)] for n in (10, 11, 13, 14, 15, 16)]
+    boxes.insert(2, [])                                    # a row with no number of its own
+    read = [10, 11, None, None, None, 15, 16]
+    assert m.align_gaps(read, boxes, _shapes()) == [10, 11, None, 13, 14, 15, 16]
+
+
+def test_digit_shapes_need_enough_agreeing_examples():
+    from app.extraction.ocr import digit_shapes
+    boxes = [[_glyph(int(c)) for c in str(n)] for n in range(10, 60)]
+    assert digit_shapes.learn(boxes[:5], list(range(10, 15))) is None
+    assert digit_shapes.learn(boxes, list(range(10, 60))).number(boxes[32])[0] == 42
+
+
+def test_continuation_rows_join_the_station_above():
+    row = dict(page=1, real=True, electors=None, confidence=.9, glyphs=[], locality="")
+    raw = [dict(row, read=1, empty=False, building="प्रा वि", area="क"),
+           dict(row, read=None, empty=True, building="", area="ख"),
+           dict(row, read=2, empty=False, building="जू हा", area="ग")]
+    kept = m.drop_continuations(raw)
+    assert [r["read"] for r in kept] == [1, 2] and kept[0]["area"] == "क ख"
+
+
+def test_a_lost_first_column_is_placed_by_the_others():
+    place, widths = [0, 200, 600, 1000], [100, 250, 500, 250]
+    found = m.place_columns([210.0, 610.0, 1010.0], [250.0, 500.0, 250.0], place, widths)
+    assert found is not None and found[0] == [1, 2, 3]
+
+
+def test_a_box_with_two_numbers_is_cut_between_them():
+    gray = np.full((300, 200), 255, np.uint8)
+    gray[40:70, 60:100] = gray[200:230, 60:100] = 0
+    assert len(m.split_lines(gray, (10, 10, 180, 280))) == 2
+    gray[200:230, 60:100] = 255
+    assert len(m.split_lines(gray, (10, 10, 180, 280))) == 1

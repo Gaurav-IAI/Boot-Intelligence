@@ -2,11 +2,15 @@
 
 Tesseract misses many short printed numbers in small boxes. A list prints all its numbers in one
 font, so the numbers Tesseract read that also fit the list's sequence teach the digit shapes, and
-every box is then read by nearest shape. Nothing is learnt across lists.
+every box is then read by nearest shape. Where a faint list gives too few such numbers, a small set of
+digits from lists that read well (`digit_bank.npz`: pictures of single printed digits, nothing else)
+gives the first readings; the list's own digits then take over.
 """
 from __future__ import annotations
 
 from collections import Counter
+from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 
@@ -94,6 +98,24 @@ class Shapes:
         idx = range(0, len(self.y), max(1, len(self.y) // 300))
         return sum(self.digit(self.x[i], skip=i)[0] == self.y[i] for i in idx) / len(idx)
 
+    def likeness(self, digits: list[np.ndarray], number: int) -> float | None:
+        """How much the digits look like the number (above 0: more like it than not); None when
+        they cannot be it."""
+        text = str(number)
+        if len(digits) == len(text) + 1:             # one stray mark beside the number
+            tries = [self.likeness(digits[:k] + digits[k + 1:], number) for k in range(len(digits))]
+            return max((t for t in tries if t is not None), default=None)
+        if len(text) != len(digits):
+            return None
+        out = []
+        for v, d in zip(digits, text):
+            own, other = self.y == int(d), self.y != int(d)
+            if not own.any() or not other.any():
+                return None
+            sim = self.x @ v
+            out.append(float(np.sort(sim[own])[-5:].mean() - np.sort(sim[other])[-5:].mean()))
+        return min(out)
+
     def number(self, digits: list[np.ndarray]) -> tuple[int | None, float]:
         if not digits:
             return None, 0.0
@@ -110,3 +132,15 @@ def learn(boxes: list[list[np.ndarray]], numbers: list[int | None]) -> Shapes | 
         return None
     shapes = Shapes(examples)
     return shapes if shapes.agreement() >= MIN_AGREEMENT else None
+
+
+@lru_cache(maxsize=1)
+def bank() -> Shapes | None:
+    """The shapes a list starts from when it cannot teach its own."""
+    at = Path(__file__).with_name("digit_bank.npz")
+    if not at.exists():
+        return None
+    with np.load(at) as d:
+        x = d["x"].astype(np.float32)
+        x /= np.linalg.norm(x, axis=1, keepdims=True) + 1e-6
+        return Shapes(list(zip(x, (int(v) for v in d["y"]))))

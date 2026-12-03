@@ -34,7 +34,7 @@ from . import ps_list_up_scan as scan
 from .engine import _tesseract_cmd, ocr_available, tesseract_config
 
 PARSER_NAME = "ps_list_up_cells"
-PARSER_VERSION = "1.4.0"     # 1.3.0: digit shapes learnt from the list; 1.4.0: pages turned on their own, tilted station columns
+PARSER_VERSION = "1.6.0"     # 1.3.0: digit shapes learnt from the list; 1.6.0: gaps re-read against the missing numbers; digit bank for faint lists
 MIN_ANCHOR_SHARE = 0.5
 
 
@@ -322,9 +322,42 @@ def drop_continuations(raw: list[dict]) -> list[dict]:
     return out
 
 
+def align_gaps(read: list[int | None], boxes: list[list[np.ndarray]], shapes) -> list[int | None]:
+    """Between two numbers of the sequence whose distance is not the count of rows between them, each
+    row is compared with the numbers missing there, in order. A row gets a number only when its own
+    printed digits look more like it than like another number."""
+    out = list(read)
+    anchors = [(i, n) for i, (n, was) in enumerate(fill_numbers(read)) if was]
+    for (i, a), (j, b) in zip(anchors, anchors[1:]):
+        rows, numbers = list(range(i + 1, j)), list(range(a + 1, b))
+        if not rows or not numbers or len(rows) > 60 or len(numbers) > 80:
+            continue
+        like = [[shapes.likeness(boxes[r], n) for n in numbers] for r in rows]
+        best = np.zeros((len(rows) + 1, len(numbers) + 1))
+        for r in range(len(rows) - 1, -1, -1):
+            for n in range(len(numbers) - 1, -1, -1):
+                best[r, n] = max(best[r + 1, n], best[r, n + 1])
+                if (v := like[r][n]) is not None and v > 0:
+                    best[r, n] = max(best[r, n], v + 0.05 + best[r + 1, n + 1])
+        r = n = 0
+        for k in rows:
+            out[k] = None
+        while r < len(rows) and n < len(numbers):
+            v = like[r][n]
+            if v is not None and v > 0 and best[r, n] == v + 0.05 + best[r + 1, n + 1]:
+                out[rows[r]] = numbers[n]
+                r, n = r + 1, n + 1
+            elif best[r, n] == best[r + 1, n]:
+                r += 1
+            else:
+                n += 1
+    return out
+
+
 def learnt_readings(boxes: list[list[np.ndarray]], read: list[int | None]) -> list[int | None]:
     """The numbers re-read by the list's own digit shapes; the readings given when those cannot be
     learnt. Boxes between two agreeing numbers teach too: their number follows from their place."""
+    first = read
     for _ in range(4):
         numbered = fill_numbers(read)
         known = [i for i, (_, was) in enumerate(numbered) if was]
@@ -334,7 +367,10 @@ def learnt_readings(boxes: list[list[np.ndarray]], read: list[int | None]) -> li
                                             for i, (n, _) in enumerate(numbered)])
         if shapes is None:
             return read
-        again = [n if n is not None else None for n, _ in map(shapes.number, boxes)]
+        again = [n for n, _ in map(shapes.number, boxes)]
+        # a list whose boxes were mostly unreadable keeps Tesseract's readings where shapes gave none
+        again = [a if a is not None else f for a, f in zip(again, first)]
+        again = align_gaps(again, boxes, shapes)
         if again == read:
             break
         read = again
@@ -368,11 +404,16 @@ def number_list(raw: list[dict]) -> tuple[dict[int, PsRow], int, float]:
         for kept in (drop_continuations(rows), [r for r in drop_continuations(rows) if not r["empty"]]):
             read = [r["read"] for r in kept]
             found.append(_number_rows(kept, read))
-            again = learnt_readings([r["glyphs"] for r in kept], read)
-            if again != read:
-                found.append(_number_rows(kept, again))
-                both = [a if a is not None else b for a, b in zip(again, read)]
-                found.append(_number_rows(kept, both))
+            boxes = [r["glyphs"] for r in kept]
+            starts = [read]
+            if (known := digit_shapes.bank()) is not None:
+                shown = [known.number(g)[0] for g in boxes]
+                starts.append([n if n is not None else t for n, t in zip(shown, read)])
+            for start in starts:
+                again = learnt_readings(boxes, start)
+                if again != read:
+                    found.append(_number_rows(kept, again))
+                    found.append(_number_rows(kept, [a if a is not None else b for a, b in zip(again, read)]))
     if not found:
         return {}, 0, 0.0
     found.sort(key=lambda f: -f[2])
@@ -449,6 +490,14 @@ def _read_layout(path: Path, *, workers: int, fewest: int | None = None) -> scan
                 turned = find_columns(find_cells(page_gray(doc, p, own)))
                 if len(turned) == usual or abs(len(turned) - usual) < abs(len(cols) - usual) - 2:
                     rot[p], pages[p] = own, turned
+            if not 3 <= len(pages[p]) <= 12:           # its direction is not known: the one that shows the table
+                for way in (90, 270):
+                    turned = find_columns(find_cells(page_gray(doc, p, (rotation + way) % 360)))
+                    if len(turned) == usual:
+                        first = [np.median([c[2] for c in col]) for col in turned]
+                        if first[0] < 0.6 * max(first):
+                            rot[p], pages[p] = (rotation + way) % 360, turned
+                            break
         full = [p for p, c in enumerate(pages) if len(c) == usual]
         middle = lambda col: float(np.median([c[0] + c[2] / 2 for c in col]))
         breadth = lambda col: float(np.median([c[2] for c in col]))
