@@ -21,6 +21,7 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -28,11 +29,12 @@ import pymupdf
 
 from ...config import settings
 from ..parsers.ps_list_up import PsRow
+from . import digit_shapes
 from . import ps_list_up_scan as scan
 from .engine import _tesseract_cmd, ocr_available, tesseract_config
 
 PARSER_NAME = "ps_list_up_cells"
-PARSER_VERSION = "1.2.0"     # 1.1.0: station column found by its sequence; rows without a closed cell
+PARSER_VERSION = "1.3.0"     # 1.3.0: digit shapes learnt from the list; continuation rows; lost columns placed
 MIN_ANCHOR_SHARE = 0.5
 
 
@@ -67,11 +69,12 @@ def find_cells(gray: np.ndarray) -> list[tuple[int, int, int, int]]:
     cols = cv2.morphologyEx(cv2.dilate(ink, k(3, 1)), cv2.MORPH_OPEN, k(1, 45))
     cols = cv2.morphologyEx(cols, cv2.MORPH_CLOSE, k(3, 45))
     grid = cv2.dilate(cv2.bitwise_or(rows, cols), k(3, 3))
+    grid[:3], grid[-3:], grid[:, :3], grid[:, -3:] = 255, 255, 255, 255     # boxes cut by the page's edge
     _, _, stats, _ = cv2.connectedComponentsWithStats(cv2.bitwise_not(grid), connectivity=4)
     h, w = gray.shape
     return [(int(x), int(y), int(cw), int(ch)) for x, y, cw, ch, area in stats[1:]
             if 28 <= cw <= 0.75 * w and 28 <= ch <= 0.3 * h and area > 0.6 * cw * ch
-            and x > 2 and y > 2 and x + cw < w - 2 and y + ch < h - 2]
+            and y > 3 and y + ch < h - 3]
 
 
 def find_columns(cells: list[tuple[int, int, int, int]]) -> list[list[tuple[int, int, int, int]]]:
@@ -193,11 +196,15 @@ def _role_text(gray: np.ndarray, col: list, stations: list) -> list[tuple[str, l
     return out
 
 
-def complete_rows(stations: list, partner: list) -> list[tuple[int, int, int, int]]:
+def complete_rows(stations: list, partner: list, where: tuple[int, int] | None = None) -> list[tuple[int, int, int, int]]:
     """The station cells, plus one for every partner cell (the building's) that has no station cell
     on its line: the station's box is open or faint there, but the row is."""
     if not stations:
-        return []
+        # the whole station column was lost on this page: where it should be
+        if where is None or where[1] < 28 or where[0] + where[1] < 28:
+            return []
+        x = max(where[0], 0)
+        return [(x, c[1], where[0] + where[1] - x, c[3]) for c in partner]
     x = int(np.median([c[0] for c in stations]))
     w = int(np.median([c[2] for c in stations]))
     have = [c for c in stations if 0.6 * w <= c[2] <= 1.6 * w]
@@ -228,13 +235,103 @@ def guess_roles(widths: list[float], station: int) -> dict[str, int | None]:
                 area=building + 1 if building + 1 <= last else None, electors=None)
 
 
-def _number_rows(raw: list[dict]) -> tuple[dict[int, PsRow], int, float]:
+def split_lines(gray: np.ndarray, cell: tuple[int, int, int, int]) -> list[tuple[int, int, int, int]]:
+    """A station box that holds several numbers one below the other (the line between them did not
+    print), cut between them."""
+    x, y, w, h = cell
+    if h < 70:
+        return [cell]
+    ink = (_crop(gray, cell, 6) < scan._DARK)[:, 2:-2]
+    lines, start = [], None
+    for i, on in enumerate([*(ink.sum(axis=1) >= 2), False]):
+        if on and start is None:
+            start = i
+        elif not on and start is not None:
+            if 14 <= i - start <= 70:
+                lines.append((start, i))
+            start = None
+    if not 2 <= len(lines) <= 8:
+        return [cell]
+    tall = max(e - s for s, e in lines)
+    if any(e - s < 0.65 * tall for s, e in lines) or any(b[0] - a[1] < 0.8 * tall for a, b in zip(lines, lines[1:])):
+        return [cell]
+    cuts = [0, *((a[1] + b[0]) // 2 + 6 for a, b in zip(lines, lines[1:])), h]
+    return [(x, y + t, w, u - t) for t, u in zip(cuts, cuts[1:])]
+
+
+def place_columns(centres: list[float], widths: list[float], place: list[float],
+                  usual_widths: list[float]) -> tuple[list[int | None], float, float] | None:
+    """Which of the list's columns each found column is, when some were lost or added on this page:
+    the assignment, in order, whose positions and widths fit best. (index per found column, scale,
+    shift) or None. `place` and `usual_widths` are in pixels of a page that shows every column."""
+    n, m = len(centres), len(place)
+    k = min(n, m)
+    if k < 2 or n > 14:
+        return None
+    best = None
+    for mine in combinations(range(n), k):
+        if n > m and n - k > 2:
+            return None
+        c = np.array([centres[i] for i in mine])
+        w = np.array([widths[i] for i in mine])
+        for theirs in combinations(range(m), k):
+            q, v = np.array([place[j] for j in theirs]), np.array([usual_widths[j] for j in theirs])
+            scale = (c[-1] - c[0]) / max(q[-1] - q[0], 1)
+            if not 0.85 <= scale <= 1.18:
+                continue
+            shift = float(np.mean(c - scale * q))
+            off = float(np.abs(c - scale * q - shift).mean() + np.abs(w - scale * v).mean() + 0.15 * abs(shift))
+            if best is None or off < best[0]:
+                best = (off, mine, theirs, float(scale), shift)
+    if best is None or best[0] > 0.04 * (place[-1] - place[0]) + 12:
+        return None
+    out: list[int | None] = [None] * n
+    for i, j in zip(best[1], best[2]):
+        out[i] = j
+    return out, best[3], best[4]
+
+
+def drop_continuations(raw: list[dict]) -> list[dict]:
+    """Without the rows that only carry on the station above (its further areas, on rows of their
+    own): their area text goes to that station. Header and column-number rows go too."""
+    out: list[dict] = []
+    for r in raw:
+        if scan._CAPTION.search(r["building"]) and r["read"] is None:
+            continue
+        if re.fullmatch(r"[\d\s]+", r["building"].translate(scan._DEV)):
+            continue
+        if r["empty"] and not r["building"] and not r["locality"]:
+            if out and r["area"]:
+                out[-1] = {**out[-1], "area": f"{out[-1]['area']} {r['area']}".strip()}
+            continue
+        out.append(r)
+    return out
+
+
+def learnt_readings(boxes: list[list[np.ndarray]], read: list[int | None]) -> list[int | None]:
+    """The numbers re-read by the list's own digit shapes; the readings given when those cannot be
+    learnt. Boxes between two agreeing numbers teach too: their number follows from their place."""
+    for _ in range(4):
+        numbered = fill_numbers(read)
+        known = [i for i, (_, was) in enumerate(numbered) if was]
+        if not known:
+            return read
+        shapes = digit_shapes.learn(boxes, [n if known[0] <= i <= known[-1] else None
+                                            for i, (n, _) in enumerate(numbered)])
+        if shapes is None:
+            return read
+        again = [n if n is not None else None for n, _ in map(shapes.number, boxes)]
+        if again == read:
+            break
+        read = again
+    return read
+
+
+def _number_rows(raw: list[dict], read: list[int | None]) -> tuple[dict[int, PsRow], int, float]:
     """(station rows by number, how many numbers were read, how good the numbering is)."""
-    raw = [r for r in raw if not (scan._CAPTION.search(r["building"]) and r["read"] is None)
-           and not re.fullmatch(r"[\d\s]+", r["building"].translate(scan._DEV))]
     rows: dict[int, PsRow] = {}
     anchors = 0
-    for r, (number, was_read) in zip(raw, fill_numbers([r["read"] for r in raw])):
+    for r, (number, was_read) in zip(raw, fill_numbers(read)):
         if number is None or number in rows or not (r["building"] or r["locality"]):
             continue
         anchors += was_read
@@ -247,6 +344,22 @@ def _number_rows(raw: list[dict]) -> tuple[dict[int, PsRow], int, float]:
     span = max(rows) - min(rows) + 1
     good = anchors >= MIN_ANCHOR_SHARE * len(rows)
     return rows, anchors, (len(rows) / span + anchors / len(rows)) * (len(rows) / max(len(raw), 1)) + good
+
+
+def number_list(raw: list[dict]) -> tuple[dict[int, PsRow], int, float]:
+    """The fullest reading of the list's rows: with and without the rows whose station box was not
+    closed, the numbers as read and as re-read by the list's own digit shapes."""
+    found = []
+    for rows in (raw, [r for r in raw if r["real"]]):
+        for kept in (drop_continuations(rows), [r for r in drop_continuations(rows) if not r["empty"]]):
+            read = [r["read"] for r in kept]
+            found.append(_number_rows(kept, read))
+            again = learnt_readings([r["glyphs"] for r in kept], read)
+            if again != read:
+                found.append(_number_rows(kept, again))
+                both = [a if a is not None else b for a, b in zip(again, read)]
+                found.append(_number_rows(kept, both))
+    return max(found, key=lambda f: f[2], default=({}, 0, 0.0))
 
 
 def read_cells_list(path: Path, ac_number: int | None = None, *, workers: int = 14) -> scan.ScanResult:
@@ -275,13 +388,31 @@ def read_cells_list(path: Path, ac_number: int | None = None, *, workers: int = 
         if not counts:
             res.warnings.append("no page with a readable table")
             return res
-        usual = counts.most_common(1)[0][0]
+        # the fullest layout that enough pages show (others lost a column to a faint line)
+        enough = max(2 if n > 4 else 1, 0.2 * sum(counts.values()))
+        usual = max((c for c, k in counts.items() if k >= enough and c <= 12), default=counts.most_common(1)[0][0])
         res.columns = usual
         full = [p for p, c in enumerate(pages) if len(c) == usual]
-        # each column's place across the table, from the pages that show all of them
-        place = np.median([[(np.median([c[0] + c[2] / 2 for c in col]) - cols[0][0][0])
-                            / max(cols[-1][0][0] + cols[-1][0][2] - cols[0][0][0], 1) for col in cols]
-                           for cols in (pages[p] for p in full)], axis=0)
+        middle = lambda col: float(np.median([c[0] + c[2] / 2 for c in col]))
+        breadth = lambda col: float(np.median([c[2] for c in col]))
+        # each column's place, from the pages that show all of them
+        place = [float(v) for v in np.median([[middle(col) - middle(pages[p][0]) for col in pages[p]] for p in full], axis=0)]
+        origin = float(np.median([middle(pages[p][0]) for p in full]))
+        widths = [float(v) for v in np.median([[breadth(col) for col in pages[p]] for p in full], axis=0)]
+        placed: list[tuple[list, float, float] | None] = []
+        for cols in pages:
+            if len(cols) == usual:
+                placed.append((list(cols), 1.0, middle(cols[0])))
+                continue
+            fit = place_columns([middle(c) - origin for c in cols], [breadth(c) for c in cols], place, widths)
+            if fit is None:
+                placed.append(None)
+                continue
+            by: list = [[] for _ in range(usual)]
+            for col, j in zip(cols, fit[0]):
+                if j is not None:
+                    by[j] = col
+            placed.append((by, fit[1], fit[2] + origin))
 
         # the station column is the one whose numbers follow one another (some lists put a tehsil,
         # serial or polling-centre column before it)
@@ -293,10 +424,19 @@ def read_cells_list(path: Path, ac_number: int | None = None, *, workers: int = 
                 lambda c: scan._digits(_crop(gray, c)), pages[p][k])]) for k in range(min(4, usual - 1))])
         total = np.sum(scores, axis=0)
         station = int(np.argmax(total)) if max(total) >= 4 and max(total) > 1.3 * max(total[0], 0) else 0
+        # close scores: the column that numbers the most boxes over the whole list
+        close = [k for k in range(len(total)) if max(total) >= 4 and total[k] >= 0.35 * max(total)]
+        if len(close) > 1:
+            def chained(k: int) -> int:
+                boxes = []
+                for p in full[:24]:
+                    gray = page_gray(doc, p, rotation)
+                    boxes += list(pool.map(lambda c: scan.read_number(scan._digits(_crop(gray, c))), pages[p][k]))
+                return sum(was for _, was in fill_numbers(boxes))
+            station = max(close, key=chained)
         gray = page_gray(doc, full[0], rotation)
         captions = [" ".join(scan._text(_crop(gray, c)) for c in col[:2]) for col in pages[full[0]]]
         roles = scan.roles_from_captions(captions)
-        widths = [float(np.median([c[2] for c in col])) for col in pages[full[len(full) // 2]]]
         # "मतदान क्षेत्र" heads the area, which follows the building: before it, it is the locality
         if roles and roles["area"] is not None and roles["building"] is not None and roles["area"] < roles["building"]:
             roles["locality"], roles["area"] = roles["area"], roles["building"] + 1
@@ -314,24 +454,18 @@ def read_cells_list(path: Path, ac_number: int | None = None, *, workers: int = 
         for p, cols in enumerate(pages):
             info = scan.ScanPage(page=p + 1, rotation=rotation, columns=len(cols))
             res.pages.append(info)
-            if len(cols) < 2:
+            if len(cols) < 2 or placed[p] is None:
                 info.skipped = "table not found"
                 continue
-            if len(cols) == usual:
-                by_place = list(cols)
-            else:                                     # some columns lost: placed by where they stand
-                x0 = cols[0][0][0]
-                span = max(cols[-1][0][0] + cols[-1][0][2] - x0, 1)
-                by_place = [[] for _ in range(usual)]
-                for col in cols:
-                    at = (np.median([c[0] + c[2] / 2 for c in col]) - x0) / span
-                    by_place[int(np.argmin(np.abs(place - at)))] = col
-            real = set(by_place[station])
-            stations = complete_rows(by_place[station], by_place[partner] if partner != station else [])
+            by_place, scale, left = placed[p]
+            gray = page_gray(doc, p, rotation)
+            closed = [s for c in by_place[station] for s in split_lines(gray, c)]
+            real = set(closed)
+            stations = complete_rows(closed, by_place[partner] if partner != station else [],
+                                     (int(left + scale * (place[station] - widths[station] / 2)), int(scale * widths[station])))
             if not stations:
                 info.skipped = "station column not found"
                 continue
-            gray = page_gray(doc, p, rotation)
             numbers = list(pool.map(lambda c: scan._digits(_crop(gray, c)), stations))
             text = {}
             for role in ("building", "locality", "area"):
@@ -344,14 +478,14 @@ def read_cells_list(path: Path, ac_number: int | None = None, *, workers: int = 
             for i in range(len(stations)):
                 conf = [c for r in text.values() for c in r[i][1]]
                 e = scan.read_number(electors[i])
-                raw.append(dict(page=p + 1, real=stations[i] in real, read=scan.read_number(numbers[i]), electors=e
+                box = digit_shapes.glyphs(_crop(gray, stations[i]))
+                raw.append(dict(page=p + 1, real=stations[i] in real, read=scan.read_number(numbers[i]), glyphs=box,
+                                empty=not box and not numbers[i], electors=e
                                 if e is not None and scan.MIN_ELECTORS <= e <= scan.MAX_ELECTORS else None,
                                 confidence=round(sum(conf) / len(conf) / 100, 3) if conf else 0.0,
                                 **{r: text[r][i][0] for r in text}))
             info.rows = len(stations)
-    # with and without the rows whose station box was not closed: whichever gives the fuller list
-    best = max((_number_rows(raw), _number_rows([r for r in raw if r["real"]])), key=lambda x: x[2])
-    rows, anchors, _ = best
+    rows, anchors, _ = number_list(raw)
     res.rows = [rows[k] for k in sorted(rows)]
     if res.rows:
         res.serial_coverage = len(res.rows) / (res.rows[-1].number - res.rows[0].number + 1)

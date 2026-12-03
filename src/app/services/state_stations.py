@@ -207,6 +207,10 @@ def _read_picture(entry, stored) -> tuple[object, str, str]:
         from ..extraction.ocr.ps_list_up_scan import read_scanned_up_list
         parsed = read_scanned_up_list(stored.path, entry.ac_number)
     parsed.printed_total = None
+    # OCR counts read on only some rows are withheld; the stations themselves do not depend on them
+    if sum(r.electors is not None for r in parsed.rows) < MIN_ELECTOR_SHARE * len(parsed.rows):
+        for r in parsed.rows:
+            r.electors = None
     why = _gate(parsed)
     return parsed, (f"ocr {why}" if why else ""), "ocr"
 
