@@ -44,7 +44,7 @@ dashboard, constituency list, search and data-quality page.
 | State | Loaded from | Depth |
 |---|---|---|
 | Uttarakhand (S28) | ECI + CEO Uttarakhand | everything above, plus constituency-level results 2012/2017/2022 (candidate-wise, from the ECI statistical reports) |
-| Uttar Pradesh (S24) | ECI + CEO Uttar Pradesh + district election offices | constituencies, Form 20 booth results 2012/2017/2022, current polling stations (Ghaziabad so far) |
+| Uttar Pradesh (S24) | ECI + CEO Uttar Pradesh + district election offices | constituencies, Form 20 booth results 2012/2017/2022, constituency-level ECI results 2012/2017/2022, current polling stations (401 of 403 constituencies) |
 | Telangana (S29) | ECI | districts, constituencies, constituency-level results 2018/2023 (candidate-wise, from the ECI statistical reports) |
 
 **Uttar Pradesh results** come from the CEO's Form 20 Excel workbooks (typed cells,
@@ -56,15 +56,15 @@ python -m app results --state "Uttar Pradesh" --district Agra --years 2022   # a
 python -m app results --state "Uttar Pradesh"                                # everything
 ```
 
-Loaded on 2026-09-26: **1,097 of 1,209 constituency-years (all 403 ACs appear in at
-least one year), 408,005 booth rows, 407,882 of which reconcile exactly with their
-printed totals.** The rest are not stored:
+Loaded on 2026-12-04: **1,202 of 1,209 constituency-years, 453,279 booth rows.** The same
+command also loads the ECI statistical reports, which give every constituency's official
+result. 1,195 sheets agree with them (the top three candidates are within 2%).
 
-- 107 sheets do not reconcile with themselves: there is no total column, or the printed
-  total contradicts the candidate columns.
-- 1 workbook is password-encrypted by the publisher.
-- 4 are unreachable (ACs 264/265 in 2017 and 2022). The site's grid pager serves 2012
-  files on page 2, and links from another year's folder are refused.
+- 7 sheets disagree with the official result. They are stored, but always shown as
+  Review required: 2012 ACs 74, 172, 305, 317, 338; 2017 ACs 246, 336.
+- 7 sheets could not be read: 2012 ACs 111, 306, 348; 2017 ACs 19, 165, 317; 2022 AC 334.
+- 115 sheets with an unusual layout were read with the official totals as a guide
+  (`form20_up_guided.py`). The booth rows still come only from the CEO's workbook.
 
 The workbooks come in several hand-made layouts (English and Hindi, .xls and .xlsx).
 The reader tries each layout and keeps the one in which the most rows reconcile. A
@@ -74,17 +74,38 @@ Re-running skips constituency-years already stored; `--refresh` re-processes the
 All warnings are written to `data/processed/review/results_uttar_pradesh_warnings.txt`.
 2007 is not loaded, because it uses the pre-2008 constituency numbers.
 
-**UP current polling stations** come from the district polling-station lists issued
-for the SIR 2026 roll. Each district publishes its own PDFs, so districts are added one
-at a time:
+**UP current polling stations** come from the polling-station lists that each district
+publishes as PDFs (index: `ceouttarpradesh.nic.in/Final.aspx`):
 
 ```bash
-python -m app stations --district Ghaziabad     # ACs 53-58: 3,395 stations, 2,901,538 electors listed
+python -m app stations                          # all districts; scanned lists need requirements-ocr.txt
+python -m app stations --district Ghaziabad     # one district
+python -m app stations --no-ocr                 # only lists with readable text
 ```
 
-Each station stores its building, locality, polling area and elector count. Where a
-list prints its own total (58 Dholana: 123,985), the station counts add up to it
-exactly.
+Loaded on 2026-12-04: **401 of 403 constituencies, 170,149 stations.**
+
+| How the list was read | Constituencies | Stations |
+|---|---|---|
+| Text in the PDF | 111 | 48,911 |
+| OCR from scanned pages (always Review required) | 291 | 121,238 |
+
+(AC 184 is split between two districts, one of each kind, so it is counted twice.)
+
+Know before using it:
+
+- **Missing:** ACs 213 and 242. A list is stored only if at least 90% of its station
+  numbers are read; theirs are not.
+- **Older lists:** 38 constituencies use a list from November 2025 to January 2026 and
+  7 use the July 2026 draft, because no newer list could be read. The month is stored in
+  `list_month`, and lists before July 2026 show an "Older list" label. 32 constituencies
+  come from Google Drive links that give no date.
+- **OCR text:** station numbers are checked against the list's own sequence. Names are
+  only as good as the scan: about 30 constituencies have an average OCR confidence below
+  50%, and their names can be unreadable (for example ACs 59, 112, 161).
+- **Gaps:** about 3,300 station numbers (2%) inside stored lists were not read. AC 58 has
+  145 stations against 448 booths in 2022.
+- **Elector counts:** only 15,696 stations have one. Most final lists do not print it.
 
 UP electoral rolls are not loaded (the 2026 rolls are captcha-gated). UP booth mapping
 is not available either: UP publishes no official 2003-to-2026 part mapping like
@@ -369,7 +390,8 @@ needs a CEO adapter plus `booth_sources=True`.
    reports instead (see "States covered").
 6. **Some UP sheets disagree with their own printed totals** — a sheet's grand total
    can differ from the sum of its booth rows, and a few rows have blank cells. Those
-   rows show as Review required; the mismatches are reported by `results`.
+   rows show as Review required; the mismatches are reported by `results`. So do all
+   rows of a sheet that disagrees with the official ECI result.
 7. **PS List 2026 cell boundaries** are imprecise (merged Excel cells); locality
    and building are stored joined rather than wrongly split.
 8. **~3% of elector rows** carry at least one unmapped conjunct glyph, reflected
@@ -377,6 +399,8 @@ needs a CEO adapter plus `booth_sources=True`.
 9. **Section numbers** are not printed in the 2003 roll format, so
    `section_number` stays NULL.
 10. **Scale is untested** — five booths, not seventy constituencies.
+11. **UP station names read by OCR contain errors** and are never Verified; two UP
+    constituencies have no station list (see "States covered").
 
 ## Next steps
 

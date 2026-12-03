@@ -141,9 +141,14 @@ The pipeline is three commands, always in this order. `refresh_all.sh` runs them
 
 ```bash
 python -m app pipeline                          # ECI structure (3 states) + all Uttarakhand data
-python -m app results --state "Uttar Pradesh"   # UP Form 20 booth results 2012/2017/2022
+python -m app results --state "Uttar Pradesh"   # UP Form 20 booth results and ECI results 2012/2017/2022
 python -m app stations                          # UP polling stations, 75 district lists
 ```
+
+Most UP station lists are scanned. A server that loads them itself needs `WITH_OCR=1`,
+the packages in `requirements-ocr.txt` and several hours. The ECI reports also need
+`playwright install chromium`. A server that imports `deploy/up_data.sqlite3.gz` needs
+none of this: the OCR has already been done.
 
 Every step is resumable. Files already in `data/raw/` are reused, and work already
 done (a constituency-year, a district list) is skipped. An interrupted run, for
