@@ -249,22 +249,37 @@ def test_only_the_newest_publication_is_tried():
     assert [edition_key(p.url) for p in picked] == ["2026/11", "2026/11", ""]
 
 
-def test_lists_older_than_the_july_draft_are_never_tried():
-    old = PsListEntry("Agra", 86, "86", "https://cdn.s3waas.gov.in/s3ab12cd34ef/uploads/2026/01/1.pdf")
-    assert candidates([old]) == []
+def test_an_older_list_is_tried_only_when_it_is_the_newest():
+    e = lambda month: PsListEntry("Agra", 86, "86", f"https://cdn.s3waas.gov.in/s3ab12cd34ef/uploads/{month}/1.pdf")
+    assert [edition_key(p.url) for p in candidates([e("2026/01")])] == ["2026/01"]
+    assert [edition_key(p.url) for p in candidates([e("2026/01"), e("2026/11")])] == ["2026/11"]
+
+
+def test_an_older_list_never_replaces_a_stored_one(db):
+    entry = PsListEntry("Ghaziabad", 58, "58", "https://cdn.s3waas.gov.in/s3ab12cd34ef/uploads/2026/01/1.pdf")
+    ac = ss.state_ac(db, "Uttar Pradesh", 58)
+    repo.upsert_polling_station(db, ac=ac, part_number=1, edition="SIR-2026", source=ss.SOURCE_UP_PS_LIST,
+                                source_url="https://x/uploads/2026/07/1.pdf", polling_station_name="kept")
+    db.commit()
+    assert ss.ingest_ac(db, FakeHttp(), ss.StationsRun(), "Ghaziabad", 58, [entry]) == "blocked"
+    assert [s.polling_station_name for s in db.query(PollingStation)] == ["kept"]
+    db.query(PollingStation).delete()
+    db.commit()
+    assert ss.ingest_ac(db, FakeHttp(), ss.StationsRun(), "Ghaziabad", 58, [entry]) == "stored"
+    assert {s.list_month for s in db.query(PollingStation)} == {"2026/01"}
 
 
 def test_storing_a_list_leaves_nothing_of_the_earlier_one(db):
     ac = ss.state_ac(db, "Uttar Pradesh", 58)
     for n in (1, 9999):          # number 1 is another station in the new list; 9999 is gone from it
         repo.upsert_polling_station(db, ac=ac, part_number=n, edition="SIR-2026", source=ss.SOURCE_UP_PS_LIST,
-                                    source_url="https://old/list.pdf", polling_station_name="old",
+                                    source_url="https://old/uploads/2025/10/list.pdf", polling_station_name="old",
                                     part_name="old list only", elector_count=777)
     db.commit()
     run = ss.load_up_polling_stations(db, FakeHttp(), districts=["Ghaziabad"], acs=(58,))
     assert run.tally["stored"] == 1
     rows = db.query(PollingStation).filter(PollingStation.ac_id == ac.id).all()
-    assert len(rows) == 145 and not [r for r in rows if r.part_name or r.source_url == "https://old/list.pdf"]
+    assert len(rows) == 145 and not [r for r in rows if r.part_name or "2025/10" in r.source_url]
 
 
 def test_a_partial_list_is_not_the_constituency(db):

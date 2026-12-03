@@ -40,3 +40,21 @@ def test_cells_of_a_bent_table_are_found():
         g[y:y + 3, xs[0]:xs[-1] + 14] = 60
     cols = m.find_columns(m.find_cells(g))
     assert len(cols) == 3 and [len(c) for c in cols] == [len(ys) - 1] * 3
+
+
+def test_a_row_whose_station_box_is_open_is_kept():
+    stations = [(10, 100, 50, 40), (10, 180, 50, 40)]
+    building = [(80, 100, 300, 40), (80, 140, 300, 40), (80, 180, 300, 40)]
+    assert m.complete_rows(stations, building) == [(10, 100, 50, 40), (10, 140, 50, 40), (10, 180, 50, 40)]
+
+
+def test_the_station_column_is_the_one_that_counts():
+    assert m.sequence_score([41, 42, None, 44, 45]) == 3
+    assert m.sequence_score([1, 2, 1, 4, 2, 1]) < 3
+    assert m.sequence_score([None, None]) == 0
+
+
+def test_several_areas_belong_to_one_station():
+    areas = [(0, 100, 50, 30), (0, 130, 50, 30), (0, 160, 50, 30)]
+    assert m._beside(areas, (0, 100, 40, 60)) == areas[:2]
+    assert m._beside([(0, 0, 50, 400)], (0, 100, 40, 60)) == [(0, 0, 50, 400)]      # merged over several rows

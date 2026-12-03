@@ -32,7 +32,7 @@ from ..extraction.ocr.ps_list_up_cells import PARSER_VERSION as CELLS_VERSION
 from ..extraction.parsers.ps_list_up import PARSER_NAME, PARSER_VERSION, parse_ps_list_up
 from ..extraction.pdf.downloader import download_pdf
 from ..http_client import HttpClient
-from ..sources.ceo_uttar_pradesh.ps_lists import DISTRICT_FALLBACKS, SOURCE_UP_PS_LIST, UpPsListClient
+from ..sources.ceo_uttar_pradesh.ps_lists import SOURCE_UP_PS_LIST, UpPsListClient
 from .state_results import UP, state_ac
 
 log = logging.getLogger(__name__)
@@ -42,7 +42,9 @@ OCR_READER = f"{CELLS_READER}/{CELLS_VERSION}"
 MIN_COVERAGE = 0.9
 MIN_ELECTOR_SHARE = 0.9
 MAX_CANDIDATES = 3
-OLDEST_EDITION = "2026/07"      # the July 2026 draft: an older upload is never the current list
+# the July 2026 draft. An older upload is used only where the constituency has no list at all,
+# and every station carries the month of its list.
+OLDEST_EDITION = "2026/07"
 MIN_SIZE_SHARE = 0.8            # of the constituency's known size; below it a list is incomplete
 
 
@@ -118,6 +120,12 @@ def _replace(db: Session, ac: AssemblyConstituency, district: str) -> int:
 
 
 _PART = re.compile(r"(?i)\bpart\b|आंशिक|भाग")
+
+
+def _stored_url(db: Session, ac: AssemblyConstituency) -> str | None:
+    return (db.query(PollingStation.source_url).filter(
+        PollingStation.ac_id == ac.id, PollingStation.edition == EDITION_CURRENT,
+        PollingStation.source == SOURCE_UP_PS_LIST).limit(1).scalar())
 
 
 def _known_size(db: Session, ac: AssemblyConstituency) -> int:
@@ -211,8 +219,6 @@ def edition_key(url: str) -> str:
 def candidates(entries: list) -> list:
     """The lists to try for one AC: only the newest publication when the page carries several
     (a final list beside the draft it replaced), at most MAX_CANDIDATES of them."""
-    entries = [e for e in entries if not edition_key(e.url) or edition_key(e.url) >= OLDEST_EDITION
-               or e.district in DISTRICT_FALLBACKS]
     newest = max((edition_key(e.url) for e in entries), default="")
     if newest:
         # the dated newest first; undated links (shared Drive files) only after them
@@ -265,9 +271,13 @@ def ingest_ac(db: Session, http: HttpClient, run: StationsRun, district: str, ac
         return outcome("blocked", f"no unique current AC {ac_number} in {UP}", "blocked:no-ac", entries[0].url)
     best, reasons = None, []
     tried = candidates(entries)
-    if not tried:
-        return outcome("blocked", f"only lists older than {OLDEST_EDITION} are published",
-                       "blocked:old-list", entries[0].url)
+    month = edition_key(tried[0].url)
+    stored_url = _stored_url(db, ac)
+    if month and month < OLDEST_EDITION and tried[0].url != stored_url:
+        if stored_url and (edition_key(stored_url) or OLDEST_EDITION) > month:
+            return outcome("blocked", f"the page only has a list of {month}, older than the stored one",
+                           "blocked:old-list", tried[0].url)
+        run.warnings.append(f"{district} AC{ac_number}: list of {month}, older than the July 2026 draft")
     for entry in tried:
         dest = cache_path(district, ac_number, entry.url)
         try:
@@ -312,7 +322,7 @@ def ingest_ac(db: Session, http: HttpClient, run: StationsRun, district: str, ac
             polling_station_name=r.building, polling_station_name_local=r.building,
             polling_station_address=r.locality, area_description=r.area,
             elector_count=r.electors, extraction_method=method,
-            extraction_confidence=round(r.confidence, 3))
+            extraction_confidence=round(r.confidence, 3), list_month=edition_key(entry.url) or None)
     n = len(parsed.rows)
     with_electors = sum(r.electors is not None for r in parsed.rows)
     listed = sum(r.electors or 0 for r in parsed.rows)

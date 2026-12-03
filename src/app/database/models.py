@@ -116,6 +116,8 @@ class PollingStation(Base, TimestampMixin):
     # are never Verified; NULL for sources that predate the column (text or official APIs).
     extraction_method: Mapped[str | None] = mapped_column(String(16))
     extraction_confidence: Mapped[float | None] = mapped_column(Float)
+    # "YYYY/MM" the list was uploaded, where its address says (UP district sites)
+    list_month: Mapped[str | None] = mapped_column(String(8))
     edition: Mapped[str] = mapped_column(String(32), default="SIR-2026")
     source: Mapped[str] = mapped_column(String(64))
     source_url: Mapped[str | None] = mapped_column(Text)
