@@ -34,7 +34,7 @@ from . import ps_list_up_scan as scan
 from .engine import _tesseract_cmd, ocr_available, tesseract_config
 
 PARSER_NAME = "ps_list_up_cells"
-PARSER_VERSION = "1.6.0"     # 1.3.0: digit shapes learnt from the list; 1.6.0: gaps re-read against the missing numbers; digit bank for faint lists
+PARSER_VERSION = "1.7.1"     # 1.3.0: digit shapes learnt from the list; 1.7.0: building and area columns checked by their words; gaps re-read against the missing numbers; digit bank for faint lists
 MIN_ANCHOR_SHARE = 0.5
 
 
@@ -226,7 +226,7 @@ def sequence_score(read: list[int | None]) -> int:
     return runs - 2 * restarts
 
 
-_BUILDING = re.compile(r"विद्यालय|वि[0०.]|प्रा[0०.]|कक्ष|क[0०.]\s*न|स्कूल|कालेज|कॉलेज|पंचायत|भवन")
+_BUILDING = re.compile(r"विद्यालय|वि[0०.]|प्रा\S{0,3}[वब][िेै]|प्रा[0०.]|कम्प|कक्ष|क[0०.]\s*न|स्कूल|कालेज|कॉलेज|पंचायत|भवन")
 
 
 def building_column(texts: list[str], station: int) -> int | None:
@@ -235,6 +235,22 @@ def building_column(texts: list[str], station: int) -> int | None:
     best = int(np.argmax(hits)) if hits else 0
     second = sorted(hits)[-2] if len(hits) > 1 else 0
     return best if hits and hits[best] >= 4 and hits[best] >= 1.5 * second else None
+
+
+def check_roles(roles: dict, texts: list[str], widths: list[float], station: int) -> dict:
+    """The roles, corrected by what a page's boxes say."""
+    last = len(texts) - 1
+    named = building_column(texts, station)
+    if named is not None and named != roles.get("building"):
+        area = named + 1 if named + 1 <= last else None
+        roles.update(building=named, area=area,
+                     locality=named - 1 if named - 1 > station and widths[named - 1] > 0.5 * widths[station] else None)
+    area = roles.get("area")
+    if area is not None and len(texts) < 10 and area + 1 < last and widths[area] < 0.35 * widths[area + 1]:
+        area = roles["area"] = area + 1                # a narrow column numbers the areas
+    if area is not None and area <= last and len(re.findall(r"वर्ग|मी[0०.]", texts[area])) >= 4:
+        roles["area"] = 5 if len(texts) == 10 and station == 0 else None
+    return roles
 
 
 def guess_roles(widths: list[float], station: int) -> dict[str, int | None]:
@@ -548,15 +564,13 @@ def _read_layout(path: Path, *, workers: int, fewest: int | None = None) -> scan
             roles["locality"], roles["area"] = roles["area"], roles["building"] + 1
         if roles is None or roles["building"] is None or roles["building"] <= station:
             roles = (dict(scan.DEFAULT_ROLES[10]) if usual == 10 and station == 0 else guess_roles(widths, station))
-            if usual != 10:
-                p = full[len(full) // 2]
-                sample = page_gray(doc, p, rot[p])
-                named = building_column([" ".join(t for t, _ in _column_text(sample, col[:14])) if k > station else ""
-                                         for k, col in enumerate(pages[p])], station)
-                if named is not None and named != roles["building"]:
-                    roles.update(building=named, locality=named - 1 if named - 1 > station else None,
-                                 area=named + 1 if named + 1 < usual else None)
-            res.warnings.append(f"header captions not read; columns taken from their shape ({usual} columns)")
+        # what the boxes say decides over captions and shape: the building column names schools and
+        # rooms, and a room's size ("20 वर्ग मी०") is not the polling area
+        p = full[len(full) // 2]
+        sample = page_gray(doc, p, rot[p])
+        texts = [" ".join(t for t, _ in _column_text(sample, col[:14])) if k > station else ""
+                 for k, col in enumerate(pages[p])]
+        roles = check_roles(dict(roles), texts, widths, station)
         roles["station"] = station
         for r in ("locality", "area", "electors"):
             if roles.get(r) is not None and (roles[r] >= usual or roles[r] == station):

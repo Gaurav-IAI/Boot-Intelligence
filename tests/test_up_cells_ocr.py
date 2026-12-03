@@ -106,3 +106,15 @@ def test_a_box_with_two_numbers_is_cut_between_them():
     assert len(m.split_lines(gray, (10, 10, 180, 280))) == 2
     gray[200:230, 60:100] = 255
     assert len(m.split_lines(gray, (10, 10, 180, 280))) == 1
+
+
+def test_columns_are_checked_by_what_their_boxes_say():
+    school, size, village = "प्राथमिक विद्यालय कक्ष " * 6, "20 वर्ग मी0 " * 8, "रामपुर नगला "
+    roles = dict(station=0, locality=None, building=1, area=None, electors=None)
+    five = m.check_roles(dict(roles), ["", village, school, village, "सभी के लिए"], [80, 150, 500, 250, 150], 0)
+    assert (five["locality"], five["building"], five["area"]) == (1, 2, 3)
+    six = m.check_roles(dict(roles), ["", village, school, "1 1 1", village, "सभी के लिए"], [80, 150, 500, 40, 250, 150], 0)
+    assert (six["building"], six["area"]) == (2, 4)
+    ten = m.check_roles(dict(station=0, locality=1, building=2, area=3, electors=7),
+                        ["", village, school, size, "हाँ", village, "सभी", "930", "2 किमी", "-"], [80] * 10, 0)
+    assert (ten["building"], ten["area"]) == (2, 5)
