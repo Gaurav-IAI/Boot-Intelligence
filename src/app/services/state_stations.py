@@ -195,6 +195,11 @@ def _read(entry, stored, *, ocr: bool) -> tuple[object | None, str, str]:
         # else: scanned table pages, behind a typed cover or under a scanner's own unreadable text
     if not ocr:
         return None, "scanned", "ocr"
+    return _read_picture(entry, stored)
+
+
+def _read_picture(entry, stored) -> tuple[object, str, str]:
+    """The list read by OCR from its page pictures (any PDF has them)."""
     from ..extraction.ocr.ps_list_up_cells import opencv_available, read_cells_cached
     if opencv_available():
         parsed = read_cells_cached(stored.path, entry.ac_number)
@@ -293,6 +298,18 @@ def ingest_ac(db: Session, http: HttpClient, run: StationsRun, district: str, ac
             reasons.append(f"unreadable ({str(exc)[:80]})")
             continue
         why = why or _incomplete(db, ac, district, entry, parsed)
+        if why and method == "text" and ocr:
+            # a text list the text reader cannot follow, or whose first pages are scans
+            try:
+                pictured, why2, method = _read_picture(entry, stored)
+            except Exception as exc:
+                why2, method = f"ocr failed: {str(exc)[:60]}", "text"
+            else:
+                why2 = why2 or _incomplete(db, ac, district, entry, pictured)
+            if why2:
+                why += f" | {why2}"
+            else:
+                parsed, why = pictured, ""
         if why:
             reasons.append(why)
             continue
