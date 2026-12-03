@@ -27,6 +27,8 @@ from ..database import repositories as repo
 from ..database.models import (
     AssemblyConstituency, District, Election, ElectionResult, PollingStation, SourceFetch, State,
 )
+from ..extraction.ocr.ps_list_up_cells import PARSER_NAME as CELLS_READER
+from ..extraction.ocr.ps_list_up_cells import PARSER_VERSION as CELLS_VERSION
 from ..extraction.parsers.ps_list_up import PARSER_NAME, PARSER_VERSION, parse_ps_list_up
 from ..extraction.pdf.downloader import download_pdf
 from ..http_client import HttpClient
@@ -36,6 +38,7 @@ from .state_results import UP, state_ac
 log = logging.getLogger(__name__)
 
 EDITION_CURRENT = "SIR-2026"
+OCR_READER = f"{CELLS_READER}/{CELLS_VERSION}"
 MIN_COVERAGE = 0.9
 MIN_ELECTOR_SHARE = 0.9
 MAX_CANDIDATES = 3
@@ -74,7 +77,8 @@ def _done(db: Session) -> set[tuple[str, int]]:
     out = set()
     for (n,) in db.query(SourceFetch.note).filter(SourceFetch.note.like(like)):
         m = re.search(r" district=(\S+) ac=(\d+) status=(stored|blocked)", n or "")
-        if m:
+        # a list only OCR failed on is tried again when the OCR reader changes
+        if m and ("status=blocked:ocr" not in n or f"reader={OCR_READER}" in n):
             out.add((m.group(1), int(m.group(2))))
     return out
 
@@ -183,8 +187,12 @@ def _read(entry, stored, *, ocr: bool) -> tuple[object | None, str, str]:
         # else: scanned table pages, behind a typed cover or under a scanner's own unreadable text
     if not ocr:
         return None, "scanned", "ocr"
-    from ..extraction.ocr.ps_list_up_scan import read_scanned_up_list
-    parsed = read_scanned_up_list(stored.path, entry.ac_number)
+    from ..extraction.ocr.ps_list_up_cells import opencv_available, read_cells_cached
+    if opencv_available():
+        parsed = read_cells_cached(stored.path, entry.ac_number)
+    else:
+        from ..extraction.ocr.ps_list_up_scan import read_scanned_up_list
+        parsed = read_scanned_up_list(stored.path, entry.ac_number)
     parsed.printed_total = None
     why = _gate(parsed)
     return parsed, (f"ocr {why}" if why else ""), "ocr"
@@ -293,7 +301,7 @@ def ingest_ac(db: Session, http: HttpClient, run: StationsRun, district: str, ac
         kind = first.split()[0]
         why = first.removeprefix("ocr ").removeprefix("layout").removeprefix("partial").strip()
         return outcome("blocked", "list not read reliably: " + "; ".join(reasons),
-                       f"blocked:{kind} {why}".strip(), url)
+                       f"blocked:{kind} {why}".strip() + (f" reader={OCR_READER}" if kind == "ocr" else ""), url)
 
     _, entry, parsed, method = best
     _replace(db, ac, district)

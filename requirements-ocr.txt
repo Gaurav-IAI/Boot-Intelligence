@@ -2,3 +2,4 @@
 # Servers that import data exports (deploy/*.sqlite3.gz) do not need these.
 -r requirements.txt
 rapidocr_onnxruntime>=1.2   # second opinion on digit cells; Tesseract itself is a system install
+opencv-python-headless>=4.9   # cell finding for scanned UP polling-station lists
