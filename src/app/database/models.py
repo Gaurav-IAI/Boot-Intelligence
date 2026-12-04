@@ -112,6 +112,12 @@ class PollingStation(Base, TimestampMixin):
     area_description: Mapped[str | None] = mapped_column(Text)
     # electors as printed in the polling-station list (UP district lists print it)
     elector_count: Mapped[int | None] = mapped_column(Integer)
+    # how the row was read: "text" (a PDF's text layer) or "ocr" (a scanned list). OCR rows
+    # are never Verified; NULL for sources that predate the column (text or official APIs).
+    extraction_method: Mapped[str | None] = mapped_column(String(16))
+    extraction_confidence: Mapped[float | None] = mapped_column(Float)
+    # "YYYY/MM" the list was uploaded, where its address says (UP district sites)
+    list_month: Mapped[str | None] = mapped_column(String(8))
     edition: Mapped[str] = mapped_column(String(32), default="SIR-2026")
     source: Mapped[str] = mapped_column(String(64))
     source_url: Mapped[str | None] = mapped_column(Text)
@@ -254,6 +260,9 @@ class ElectionResult(Base, TimestampMixin):
     # [{"name", "party"}] in the same column order, where the source prints them
     # legibly (UP Excel sheets); NULL where names are not attributable.
     candidates_json: Mapped[str | None] = mapped_column(Text)
+    # the sheet's booth sums against the constituency's official result: "ok" | "mismatch" |
+    # NULL (not compared). A mismatch keeps every row of the sheet out of "verified".
+    ac_total_check: Mapped[str | None] = mapped_column(String(16))
     source: Mapped[str] = mapped_column(String(64))
     source_file: Mapped[str | None] = mapped_column(Text)
     source_url: Mapped[str | None] = mapped_column(Text)

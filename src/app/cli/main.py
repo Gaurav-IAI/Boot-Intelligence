@@ -472,6 +472,12 @@ def cmd_results(
                     console.print("Booth-level 2018 results (OCR, several hours): add --booths")
                     raise typer.Exit(0 if ac_run.stored else 1)
             else:
+                if name == "Uttar Pradesh" and not dists and not ac_t:
+                    # every constituency's result from the ECI report, beside the booth-level Form 20
+                    ac_run = load_ac_results(db, http, name, years=year_t, resume=resume)
+                    console.print(ac_run.summary())
+                    for w in ac_run.warnings[:20]:
+                        console.print(f"[yellow]warning:[/] {w}")
                 run = load_state_results(db, http, name, years=year_t, districts=dists, acs=ac_t,
                                          resume=resume, refresh=refresh)
         except LookupError as exc:
@@ -499,6 +505,8 @@ def cmd_stations(
     acs: str = typer.Option("all", "--acs", help="'all' or comma-separated AC numbers"),
     refresh: bool = typer.Option(False, "--refresh", help="re-process lists already stored or blocked"),
     resume: bool = typer.Option(True, "--resume/--no-resume", help="reuse downloaded PDFs"),
+    ocr: bool = typer.Option(True, "--ocr/--no-ocr",
+                             help="read scanned lists by OCR (needs Tesseract with hin); OCR rows are review-only"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ):
     """Load current (SIR 2026) polling stations for Uttar Pradesh from district polling-station lists.
@@ -514,12 +522,26 @@ def cmd_stations(
     init_db()
     with get_session() as db, _http(3) as http:
         try:
-            run = load_up_polling_stations(db, http, districts=dists, acs=ac_t, resume=resume, refresh=refresh)
+            if ocr:
+                from ..extraction.ocr.engine import ocr_available
+                ok, why = ocr_available()
+                if not ok:
+                    console.print(f"[yellow]OCR unavailable ({why}); scanned lists stay blocked[/]")
+                    ocr = False
+            run = load_up_polling_stations(db, http, districts=dists, acs=ac_t, resume=resume,
+                                           refresh=refresh, ocr=ocr)
         except LookupError as exc:
             console.print(f"[red]{exc}[/]")
             raise typer.Exit(1)
     for w in run.warnings[:40]:
         console.print(f"[yellow]warning:[/] {w}")
+    if run.warnings:
+        review = settings.processed_dir / "review"
+        review.mkdir(parents=True, exist_ok=True)
+        log_path = review / "stations_uttar_pradesh_warnings.txt"
+        log_path.write_text("\n".join(run.warnings) + "\n", encoding="utf-8")
+        more = f"{len(run.warnings) - 40} more; " if len(run.warnings) > 40 else ""
+        console.print(f"[yellow]… {more}all {len(run.warnings)} warnings in {log_path}[/]")
     console.print(f"\n[bold]{run.summary()}[/]")
     if run.tally["failed"]:
         raise typer.Exit(1)

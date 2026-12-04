@@ -13,6 +13,16 @@
   <a href="/ac/{{ d.ac.id }}">{% if cur %}AC {{ d.ac.ac_number }} — {{ d.ac.ac_name }}{% else %}AC {{ d.ac.ac_number }} — {{ d.ac.ac_name }} ({{ d.ac.delimitation }} historical roll){% endif %}</a>
   · {{ d.district.district_name }}{% if st.area_description and st.area_description != 'सभी' %} · Areas: {{ st.area_description }}{% endif %}
 </div>
+{% if st.list_month and st.list_month < '2026/07' %}
+<div class="panel mt">{{ ui.chip('warn', 'Older list') }} From the list published in <strong>{{ st.list_month }}</strong>;
+  no readable newer list was found for this constituency. Station numbers may have changed since.</div>
+{% endif %}
+{% if st.extraction_method == 'ocr' %}
+<div class="panel mt">{{ ui.chip('warn', 'Review required') }}
+  <strong>Read by OCR from a scanned list.</strong> The station number fits the list's sequence, but the
+  names{% if st.elector_count %} and the elector count{% endif %} are machine-read and may contain errors
+  (OCR confidence {{ '%.0f' % ((st.extraction_confidence or 0) * 100) }}%). Check against the source PDF before use.</div>
+{% endif %}
 
 <div class="two mt" style="margin-top:24px">
 <div>
@@ -30,7 +40,7 @@
       {{ ui.gender(g.male, g.female, g.other_unknown) }}
     {% elif st.elector_count %}
       <div style="font-size:40px;font-weight:700;line-height:1.1">{{ st.elector_count|n }} <span style="font-size:18px;color:var(--ink2)">electors</span></div>
-      <div class="muted small">As printed in the district polling-station list ({{ source_label(st.source) }}).
+      <div class="muted small">{% if st.extraction_method == 'ocr' %}Read by OCR from{% else %}As printed in{% endif %} the district polling-station list ({{ source_label(st.source) }}).
         The voter roll itself is not available, so there is no gender or age breakdown.</div>
     {% else %}
       <div class="panel mt"><p><strong>Current voter roll: not available from the current public source.</strong>

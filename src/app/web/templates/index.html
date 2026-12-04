@@ -42,7 +42,8 @@
       {{ aq.verified|n }} of {{ aq.results|n }} constituency results verified</div></div>
   {% elif s.booth_sources or not s.results %}
   <div class="bs"><div class="v">{{ s.stations_current|n }}</div><div class="l">Current Polling Stations</div>
-    <div class="s">current list loaded for {{ s.acs_with_stations }} of {{ s.acs_current }} constituencies</div></div>
+    <div class="s">current list loaded for {{ s.acs_with_stations }} of {{ s.acs_current }} constituencies{% if s.stations_ocr %};
+      {{ s.stations_ocr|n }} read by OCR from scanned lists (review required){% endif %}</div></div>
   {% else %}
   <div class="bs"><div class="v">{{ s.results|n }}</div><div class="l">Historical Booth Results</div>
     <div class="s">Form 20 rows for {{ result_acs|length }} of {{ s.acs_current }} constituencies; {{ rq.verified|n }} vote-sum verified{% if oc %};

@@ -49,6 +49,18 @@ AC_RESULT_SOURCES: dict[str, dict[int, dict[str, str]]] = {
                "browser_file": "Detailed Results",           # picked from the site's file list
                "file": "2018_Detailed_Results.pdf"},
     },
+    "Uttar Pradesh": {
+        2022: {"page": "https://old.eci.gov.in/files/file/14185-uttar-pradesh-general-legislative-election-2022/",
+               "browser_file": "10-Detailed Results.xlsx",
+               "file": "2022_Detailed_Results.xlsx"},
+        2017: {"page": "https://old.eci.gov.in/files/file/3471-uttar-pradesh-general-legislative-election-2017/",
+               "browser_file": "Detailed Results.xlsx",
+               "file": "2017_Detailed_Results.xlsx"},
+        # one PDF holding the whole statistical report; "Detailed Results" is a part of it
+        2012: {"page": "https://old.eci.gov.in/files/file/3262-uttar-pradesh-2012/",
+               "browser_file": "2012.pdf",
+               "file": "2012_Statistical_Report.pdf"},
+    },
     "Uttarakhand": {
         2022: {"page": "https://old.eci.gov.in/files/file/14169-uttarakhand-general-legislative-election-2022/",
                "browser_file": "Detailed Results.xlsx",

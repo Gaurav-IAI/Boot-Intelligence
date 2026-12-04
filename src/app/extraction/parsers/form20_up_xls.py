@@ -28,7 +28,7 @@ from . import krutidev
 from .form20_2012 import BoothResult, Form20Result
 
 PARSER_NAME = "form20_up_xls"
-PARSER_VERSION = "1.2.0"
+PARSER_VERSION = "1.3.0"
 
 MIN_DISTINCT_SHARE = 0.75
 
@@ -121,6 +121,11 @@ class _XlsxBook:
         return next(s for s in self._sheets if s.name == name)
 
 
+# The key Excel itself uses to "encrypt" a workbook that opens with no password prompt (write
+# protection only). A workbook locked with the publisher's own password stays unreadable.
+EXCEL_DEFAULT_KEY = "VelvetSweatshop"
+
+
 def _open_book(path: Path):
     """Legacy .xls through xlrd, .xlsx through openpyxl — decided by content, not extension."""
     with open(path, "rb") as fh:
@@ -128,7 +133,31 @@ def _open_book(path: Path):
     if head == b"PK\x03\x04":
         return _XlsxBook(path)
     import xlrd
-    return xlrd.open_workbook(str(path), on_demand=True)
+    try:
+        return xlrd.open_workbook(str(path), on_demand=True)
+    except xlrd.XLRDError as exc:
+        if "encrypted" not in str(exc).lower():
+            raise
+        book = xlrd.open_workbook(file_contents=_decrypt_default(path), on_demand=True)
+        book.opened_with_default_key = True
+        return book
+
+
+def _decrypt_default(path: Path) -> bytes:
+    import io
+
+    import msoffcrypto
+    with open(path, "rb") as fh:
+        office = msoffcrypto.OfficeFile(fh)
+        office.load_key(password=EXCEL_DEFAULT_KEY)
+        out = io.BytesIO()
+        office.decrypt(out)       # raises if the workbook has a password of its own
+    return out.getvalue()
+
+
+def _adjusted(r: UpForm20Result) -> bool:
+    return any(k in w for w in r.warnings for k in ("turnout total", "without its 'Votes Secured'",
+                                                    "no polling-station names"))
 
 
 def parse_form20_up(path: Path, ac_number: int, year: int | None = None) -> UpForm20Result:
@@ -156,13 +185,25 @@ def parse_form20_up(path: Path, ac_number: int, year: int | None = None) -> UpFo
     for sheet in _generic_sheets(book, ac_number):
         tries.append(_parse_generic(sheet, ac_number, fresh("structural", sheet)))
     # a reading whose booth numbers repeat heavily is some other table (candidates x rounds)
-    tries = [r for r in tries if r.distinct_share >= MIN_DISTINCT_SHARE]
-    best = max(tries, key=lambda r: (r.booths_with_matching_sum, len(r.booths)), default=None)
+    kept = [r for r in tries if r.distinct_share >= MIN_DISTINCT_SHARE]
+    # a reading that had to be adjusted (turnout as the total, an unlabelled block, no names)
+    # never displaces an equally good plain one
+    best = max(kept, key=lambda r: (r.booths_with_matching_sum, len(r.booths), not _adjusted(r)), default=None)
     if best is None or not best.booths:
         res = UpForm20Result(ac_number=ac_number, election_year=year or 0)
         res.warnings.append(f"no readable sheet for AC {ac_number} in {path.name} "
                             f"(sheets: {book.sheet_names()})")
+        # why each reader gave up, so the review file says what to fix
+        for r in tries:
+            why = "; ".join(r.warnings) or "no booth rows"
+            if r.booths and r.distinct_share < MIN_DISTINCT_SHARE:
+                why = f"{len(r.booths)} rows but only {r.distinct_share:.0%} distinct booth numbers"
+            res.warnings.append(f"reader {r.layout.get('kind')} on sheet {r.layout.get('sheet')!r}: {why}")
+        if not tries:
+            res.warnings.append("no reader applies: no AC sheet, Hindi header or structural table found")
         return res
+    if getattr(book, "opened_with_default_key", False):
+        best.warnings.append("workbook is write-protected with Excel's default key; opened without a password")
     return best
 
 
@@ -196,12 +237,12 @@ def _parse_triplets(sh, ac_number: int, res: UpForm20Result) -> UpForm20Result:
                       turnout_total_col=turnout_total, tendered_col=tendered)
 
     # --- rows --------------------------------------------------------------
-    raw_rows = []
+    raw_rows, grand_row = [], None
     for r in range(sub + 1, sh.nrows):
         row = sh.row_values(r)
         first = _text(row[0]).lower()
         if first.startswith("grand total") or first == "total":
-            res.grand_total_valid = _num(row[total_col])
+            grand_row = row
             break
         # Some sheets leave the AC No. cell blank on a run of rows; once this AC's
         # rows have started, a blank there still belongs to it.
@@ -215,12 +256,60 @@ def _parse_triplets(sh, ac_number: int, res: UpForm20Result) -> UpForm20Result:
         res.warnings.append("no polling-station rows found")
         return res
 
+    # a block after the last labelled one whose "Votes Secured" label is missing or shifted:
+    # a name over its S.No. column, two blanks after it, and numbers in the third on most rows
+    i = max(vote_cols) + 1
+    while i < (total_col or len(top_row)) - 2:
+        if (top_row[i] and not top_row[i + 1] and not top_row[i + 2]
+                and sum(_num(row[i + 2]) is not None for *_, row in raw_rows) >= 0.9 * len(raw_rows)):
+            res.warnings.append(f"vote column for {top_row[i]!r} found without its 'Votes Secured' label")
+            vote_cols.append(i + 2)
+            names.append(top_row[i])
+            res.candidate_column_count = len(vote_cols)
+            res.layout.update(vote_cols=vote_cols)
+            i += 3
+        else:
+            i += 1
+    # a block left blank on every row (an unfilled NOTA block, say) is not a column of votes;
+    # a cell blank on only some rows still fails that row's check
+    unfilled = [i for i, c in enumerate(vote_cols) if all(_num(row[c]) is None for *_, row in raw_rows)]
+    if unfilled:
+        res.warnings.append(f"{len(unfilled)} vote column(s) blank on every row ignored: "
+                            + ", ".join(repr(names[i]) for i in unfilled))
+        vote_cols = [c for i, c in enumerate(vote_cols) if i not in unfilled]
+        names = [n for i, n in enumerate(names) if i not in unfilled]
+        res.candidate_column_count = len(vote_cols)
+        res.layout.update(vote_cols=vote_cols)
     station_names = [_text(row[2]) for *_, row in raw_rows]
     kruti = _vowel_share(station_names) < KRUTIDEV_MAX_VOWEL_SHARE
     res.names_encoding = "krutidev" if kruti else "latin"
     parties = [_text(raw_rows[0][3][c - 1]) or None for c in vote_cols]
     res.candidates = _finish_candidates([Candidate(name=_clean_name(n) if _is_name_label(n) else "", party=p)
                                          for n, p in zip(names, parties)])
+
+    # Where the printed "Total Votes Secured" fails on most rows (a broken formula column) but the
+    # votes add up to the printed turnout total, that total is the one they reconcile with; said
+    # so in the warnings. Every vote cast is in the turnout, so NOTA counts there: as a triplet
+    # block it is already a vote column; printed as a lone "NOTA" column it is added.
+    in_blocks = {j for c in vote_cols for j in (c - 2, c - 1, c)}
+    lone_nota = next((i for i, v in enumerate(top_row) if i not in in_blocks and i != total_col
+                      and any(k in v.lower() for k in _NOTA_KEYS)), None)
+
+    def rate(col: int | None, extra: int | None = None) -> float:
+        if col is None:
+            return 0.0
+        ok = 0
+        for *_, row in raw_rows:
+            cells = [_num(row[c]) for c in vote_cols + ([extra] if extra is not None else [])]
+            ok += None not in cells and _num(row[col]) is not None and sum(cells) == _num(row[col])
+        return ok / len(raw_rows)
+    printed_rate, turnout_rate = rate(total_col), rate(turnout_total, lone_nota)
+    nota_col = None
+    if printed_rate < 0.5 and turnout_rate >= 0.9:
+        res.warnings.append(f"'Total Votes Secured' matches only {printed_rate:.0%} of rows; votes "
+                            f"reconciled against the printed turnout total ({turnout_rate:.0%})")
+        total_col, nota_col = turnout_total, lone_nota
+        res.layout.update(total_col=total_col, total_is_turnout=True, nota_col=nota_col)
 
     for (r, part, suffix, row), raw_name in zip(raw_rows, station_names):
         if kruti:
@@ -232,6 +321,10 @@ def _parse_triplets(sh, ac_number: int, res: UpForm20Result) -> UpForm20Result:
         cells = [_num(row[c]) for c in vote_cols]
         votes = [v for v in cells if v is not None]       # a blank cell shortens the row -> review
         total_valid = _num(row[total_col])
+        nota_v = _num(row[nota_col]) if nota_col is not None else None
+        if nota_col is not None:
+            # the turnout counts NOTA; the candidates' valid votes are that total less NOTA
+            total_valid = total_valid - nota_v if total_valid is not None and nota_v is not None else None
         res.booths.append(BoothResult(
             part_number=part, polling_station_name=name or None,
             polling_station_name_raw=raw_name or None, candidate_votes=votes,
@@ -240,9 +333,11 @@ def _parse_triplets(sh, ac_number: int, res: UpForm20Result) -> UpForm20Result:
             total_votes=_num(row[turnout_total]) if turnout_total is not None else None,
             sum_matches_total=(len(votes) == len(cells) and total_valid is not None
                                and sum(votes) == total_valid),
-            source_page=r + 1, confidence=conf))
+            source_page=r + 1, confidence=conf, nota_votes=nota_v))
     if electors is not None:
         res.total_electors = sum(_num(row[electors]) or 0 for *_, row in raw_rows)
+    if grand_row is not None:
+        res.grand_total_valid = _num(grand_row[total_col])
 
     booth_sum = sum(b.total_valid_votes or 0 for b in res.booths)
     if res.grand_total_valid is not None and res.grand_total_valid != booth_sum:
@@ -406,44 +501,91 @@ def _generic_sheets(book, ac_number: int):
 
 def _is_data_row(row, pc: int, nc: int | None = None) -> bool:
     """A polling-station row: station number in column `pc`, its name in `nc` (the next
-    column, or the one after when the column between holds only a blank or 0)."""
+    column, or the one after when the column between holds only a blank or 0, or the
+    column before: "Name of Polling Station | PS_NO")."""
     nc = pc + 1 if nc is None else nc
-    if nc + 1 >= len(row) or not _PS.match(_text(row[pc])):
+    after = max(pc, nc)
+    if after + 1 >= len(row) or not _PS.match(_text(row[pc])):
         return False
     if nc == pc + 2 and _text(row[pc + 1]) not in ("", "0"):
         return False
     name = _text(row[nc])
     if not name or _num(row[nc]) is not None:
         return False
-    return sum(1 for v in row[nc + 1:] if _num(v) is not None) >= 5
+    return sum(1 for v in row[after + 1:] if _num(v) is not None) >= 5
 
 
-def _station_columns(rows) -> tuple[int, int]:
-    """(station-number column, name column) matching the most rows; the station number
-    must vary between rows (a column of zeros is not one)."""
+def _station_columns(rows) -> tuple[int, int, bool]:
+    """(station-number column, name column, widened) matching the most rows; the station
+    number must vary between rows (a column of zeros is not one). The usual places (number in
+    the first three columns, name one or two after it) are tried first; only when they find
+    no table is the search widened (Sl.No | AC No | PS No | Name, or "Name | PS_NO")."""
     def score(pc: int, nc: int) -> int:
         hits = [r for r in rows if _is_data_row(r, pc, nc)]
         distinct = {_text(r[pc]) for r in hits}
         return len(hits) if len(distinct) * 2 > len(hits) else 0
-    return max(((pc, pc + off) for pc in range(3) for off in (1, 2)), key=lambda p: (score(*p), -p[1]))
+    usual = [(pc, pc + off) for pc in range(3) for off in (1, 2)]
+    best = max(usual, key=lambda p: (score(*p), -p[1]))
+    if score(*best) >= 10:
+        return (*best, False)
+    wider = [(pc, pc + off) for pc in range(5) for off in (1, 2, -1)
+             if pc + off >= 0 and (pc, pc + off) not in usual]
+    alt = max(wider, key=lambda p: (score(*p), -p[1] if p[1] > p[0] else -99))
+    return (*alt, True) if score(*alt) > score(*best) else (*best, False)
+
+
+NAMELESS_MIN_ROWS = 50
+
+
+def _is_numbering_row(row) -> bool:
+    """The "1 | 2 | 3 | 4 ..." row that numbers the columns under a header."""
+    nums = [_num(v) for v in row[:8]]
+    nums = [n for n in nums if n is not None]
+    return len(nums) >= 5 and all(b == a + 1 for a, b in zip(nums, nums[1:]))
+
+
+def _nameless_station_column(rows) -> tuple[int, list] | None:
+    """(station column, data rows) for a sheet that prints no station names: the station
+    number, then only numbers. Accepted only as a whole list — at least NAMELESS_MIN_ROWS
+    distinct stations starting at 1 or 2 — so one counting round's sheet is never taken for
+    the constituency."""
+    best = None
+    for pc in range(3):
+        # (station 0 rows are formula padding: zeros across the sheet; a row counting 1, 2, 3 ...
+        # is the column-numbering row under the header)
+        hits = [(i, r) for i, r in enumerate(rows) if pc + 5 < len(r) and _PS.match(_text(r[pc]))
+                and _num(r[pc]) != 0 and all(_num(v) is None for v in r[:pc])
+                and sum(1 for v in r[pc + 1:] if _num(v) is not None) >= 5
+                and not _is_numbering_row(r)]
+        parts = [int(_PS.match(_text(r[pc])).group(1)) for _, r in hits]
+        if (len(set(parts)) >= NAMELESS_MIN_ROWS and min(parts) <= 2
+                and len(set(parts)) >= 0.9 * len(parts) and (best is None or len(hits) > len(best[1]))):
+            best = (pc, hits)
+    return best
 
 
 def _parse_generic(sh, ac_number: int, res: UpForm20Result) -> UpForm20Result:
     rows = [sh.row_values(r) for r in range(sh.nrows)]
-    pc, nc = _station_columns(rows)
+    pc, nc, widened = _station_columns(rows)
     data = [(i, r) for i, r in enumerate(rows) if _is_data_row(r, pc, nc)]
+    nameless = False
+    if len(data) < 10 and (found := _nameless_station_column(rows)):
+        (pc, data), nc, nameless, widened = found, found[0], True, True
     if len(data) < 10:
         res.warnings.append("no polling-station rows found")
         return res
-    # a first column that repeats one AC number must repeat this one (a varying first
+    # a column before the station that repeats one AC number must repeat this one (a varying
     # column is a row serial, not an AC number)
-    if pc > 0:
-        firsts = Counter(_num(r[0]) for _, r in data if _num(r[0]) is not None)
+    repeated = []
+    for j in (range(min(pc, nc)) if widened else range(1 if pc > 0 else 0)):
+        firsts = Counter(_num(r[j]) for _, r in data if _num(r[j]) is not None)
         if firsts:
             value, n = firsts.most_common(1)[0]
-            if n * 2 >= len(data) and value != ac_number:
-                res.warnings.append(f"sheet belongs to AC {value}, not {ac_number}")
-                return res
+            if n * 2 >= len(data):
+                repeated.append(value)
+    if repeated and ac_number not in repeated:
+        res.warnings.append(f"sheet belongs to AC {repeated[0]}, not {ac_number}")
+        return res
     first = data[0][0]
     header = [" ".join(_text(rows[h][j]) for h in range(max(0, first - 6), first)).lower()
               for j in range(sh.ncols)]
@@ -458,15 +600,16 @@ def _parse_generic(sh, ac_number: int, res: UpForm20Result) -> UpForm20Result:
             return "const" if len({n for n in nums if n is not None}) == 1 else "var"
         return "text"
 
-    kinds = {j: col_kind(j) for j in range(nc + 1, sh.ncols)}
-    window = range(nc + 1, min(nc + 11, sh.ncols))
+    after = max(pc, nc)          # the columns after the station number and name
+    kinds = {j: col_kind(j) for j in range(after + 1, sh.ncols)}
+    window = range(after + 1, min(after + 11, sh.ncols))
     # ("Voters Secured" heads candidate columns in some sheets: not part of the turnout block)
     pre = [j for j in window if any(k in header[j] for k in _PRE_KEYS) and "secur" not in header[j]]
-    start = (max(pre) + 1) if pre else nc + 1
+    start = (max(pre) + 1) if pre else after + 1
     words = {j: [w for w in header[j].split() if not w.replace(".", "").isdigit()] for j in window}
     turnout_total = next((j for j in window if words[j][-1:] == ["total"]), None)   # below "Voters Turnout"
     tendered = next((j for j in window if "tender" in header[j].replace("-", "").replace(" ", "")), None)
-    electors = nc + 1 if kinds.get(nc + 1) == "var" else None
+    electors = after + 1 if kinds.get(after + 1) == "var" else None
 
     ps_numbers = [_num(r[pc]) for _, r in data]
 
@@ -507,10 +650,24 @@ def _parse_generic(sh, ac_number: int, res: UpForm20Result) -> UpForm20Result:
             rate = sum_rate(cols, t)
             if best is None or rate > best[0]:
                 best = (rate, t, cols)
+    # Some sheets print no candidates' total at all; their only printed total is the turnout
+    # "Total" before the candidate block. With no NOTA or rejected column (2012, EVM booths)
+    # every vote cast is a candidate's, so the candidates must sum to it — used only when no
+    # total after the candidates reconciles, and said so in the warnings.
+    against_turnout = False
+    if (best is None or best[0] < 0.5) and turnout_total is not None and nota is None:
+        cols = [c for c in region if c > turnout_total]
+        if len(cols) >= 2:
+            rate = sum_rate(cols, turnout_total)
+            if rate >= 0.5 and (best is None or rate > best[0]):
+                best, against_turnout = (rate, turnout_total, cols), True
     if best is None or best[0] < 0.5:
         res.warnings.append("candidate columns do not reconcile with any total column")
         return res
     _, total_col, chosen = best
+    if against_turnout:
+        res.warnings.append("no candidates' total column: candidate votes reconciled against the "
+                            "printed turnout total")
     total_has_nota = nota is not None and nota in chosen
     vote_cols = [c for c in chosen if c != nota]
     res.candidate_column_count = len(vote_cols)
@@ -541,8 +698,10 @@ def _parse_generic(sh, ac_number: int, res: UpForm20Result) -> UpForm20Result:
         cands.append(Candidate(name=label, party=party))
     res.candidates = _finish_candidates(cands)
 
-    station_names = [_text(r[nc]) for _, r in data]
-    kruti = _vowel_share(station_names) < KRUTIDEV_MAX_VOWEL_SHARE and not any(
+    if nameless:
+        res.warnings.append("the sheet prints no polling-station names: stored by number only")
+    station_names = ["" if nameless else _text(r[nc]) for _, r in data]
+    kruti = not nameless and _vowel_share(station_names) < KRUTIDEV_MAX_VOWEL_SHARE and not any(
         "ऀ" <= ch <= "ॿ" for n in station_names[:20] for ch in n)
     res.names_encoding = "krutidev" if kruti else "latin"
     aux = 0

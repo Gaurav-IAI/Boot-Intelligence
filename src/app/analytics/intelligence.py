@@ -855,7 +855,7 @@ def expected_column_count(counts: list[int]) -> int | None:
 
 
 def form20_row_check(columns: list[int] | None, total_valid: int | None,
-                     expected_columns: int | None = None) -> tuple[str, str]:
+                     expected_columns: int | None = None, ac_check: str | None = None) -> tuple[str, str]:
     """The one rule that decides whether a Form 20 row is verified.
 
     Recomputed from the stored vote columns on every call — the `vote_sum_matches`
@@ -863,8 +863,13 @@ def form20_row_check(columns: list[int] | None, total_valid: int | None,
     its columns sum exactly to the printed total valid votes AND it has the same
     number of vote columns as the rest of its result sheet (a blank or unread cell
     keeps the sum but shifts every later column onto the wrong candidate).
+    A sheet whose booths do not add up to the constituency's official result
+    (`ac_check` "mismatch") has no verified row.
     Returns (reliability, note): ok | check_failed | not_backfilled.
     """
+    if ac_check == "mismatch":
+        return "check_failed", ("This sheet's booths do not add up to the constituency's official result "
+                                "(Election Commission), so none of its rows are verified.")
     if columns is None:
         return "not_backfilled", "Candidate vote columns are not stored, so this row cannot be checked."
     if total_valid is None or sum(columns) != total_valid:
@@ -881,7 +886,7 @@ def form20_row_check(columns: list[int] | None, total_valid: int | None,
 
 def _result_view(r: ElectionResult, e: Election, expected_columns: int | None) -> ResultView:
     cols = json.loads(r.candidate_votes_json) if r.candidate_votes_json else None
-    rel, note = form20_row_check(cols, r.total_valid_votes, expected_columns)
+    rel, note = form20_row_check(cols, r.total_valid_votes, expected_columns, r.ac_total_check)
     return ResultView(
         id=r.id, year=e.election_year, election_type=e.election_type,
         ac_number=r.ac_number, part_number=r.part_number,
@@ -953,7 +958,7 @@ def result_checks(db: Session, state_id: int | None = None) -> list[ResultCheck]
     rows = db.execute(select(ElectionResult.id, ElectionResult.election_id, Election.election_year,
                              ElectionResult.ac_number, ElectionResult.part_number,
                              ElectionResult.candidate_votes_json, ElectionResult.total_valid_votes,
-                             ElectionResult.candidates_json.is_not(None))
+                             ElectionResult.candidates_json.is_not(None), ElectionResult.ac_total_check)
                       .join(Election, ElectionResult.election_id == Election.id)
                       .where(Election.state == _scope_state_name(db, state_id))
                       .order_by(Election.election_year, ElectionResult.ac_number,
@@ -966,7 +971,7 @@ def result_checks(db: Session, state_id: int | None = None) -> list[ResultCheck]
     expected = {k: expected_column_count(v) for k, v in counts.items()}
     out = []
     for r, c in zip(rows, cols):
-        rel, _ = form20_row_check(c, r[6], expected.get((r[1], r[3])))
+        rel, _ = form20_row_check(c, r[6], expected.get((r[1], r[3])), r[8])
         out.append(ResultCheck(id=r[0], year=r[2], ac_number=r[3], part_number=r[4], reliability=rel,
                                margin=compute_margin(c, r[6], rel == "ok"), named=bool(r[7])))
     return out
@@ -1269,6 +1274,7 @@ class BoothRow:
     historical_note: str
     flags: list[Flag]
     health: Health
+    extraction_method: str | None = None    # "ocr": read from a scanned list, review only
 
     @property
     def flag_codes(self) -> str:
@@ -1319,7 +1325,8 @@ def build_booth_rows(db: Session, ac: AssemblyConstituency,
             name_local=st.polling_station_name_local, areas=st.area_description,
             edition=st.edition, source=st.source, has_roll=roll is not None,
             agg=agg, stats=bs, mapping_status=mstatus, mapping_note=mnote, mappings=mine,
-            historical_status=hstatus, historical_note=hnote, flags=flags, health=health))
+            historical_status=hstatus, historical_note=hnote, flags=flags, health=health,
+            extraction_method=st.extraction_method))
     return rows
 
 
@@ -1668,6 +1675,7 @@ class AcAvailability:
     ac: AssemblyConstituency
     district: District
     current_stations: int = 0
+    ocr_stations: int = 0               # of the current ones, read by OCR (review only)
     historical_stations: int = 0
     current_roll_records: int = 0
     historical_roll_records: int = 0
@@ -1718,7 +1726,10 @@ class AcAvailability:
         if self.is_current:
             return [
                 {"label": "Current polling stations",
-                 **({"state": "yes", "detail": f"{indian(self.current_stations)} stations (SIR-2026)"}
+                 **({"state": "partial" if self.ocr_stations else "yes",
+                     "detail": f"{indian(self.current_stations)} stations (SIR-2026)"
+                               + (f"; {indian(self.ocr_stations)} read by OCR from a scanned list, "
+                                  "review required" if self.ocr_stations else "")}
                     if self.current_stations else {"state": "no", "detail": "Not loaded yet"})},
                 {"label": "Current electoral roll",
                  **({"state": "yes", "detail": f"{indian(self.current_roll_records)} records"}
@@ -1751,6 +1762,10 @@ def _availability_counts(db: Session) -> dict[str, list]:
     return {
         "stations": db.execute(select(PollingStation.ac_id, PollingStation.edition, func.count())
                                .group_by(PollingStation.ac_id, PollingStation.edition)).all(),
+        "ocr_stations": db.execute(select(PollingStation.ac_id, func.count())
+                                   .where(PollingStation.edition == EDITION_CURRENT,
+                                          PollingStation.extraction_method == "ocr")
+                                   .group_by(PollingStation.ac_id)).all(),
         "electors": db.execute(
             select(PollingStation.ac_id, PollingStation.edition, func.count(Elector.id))
             .join(Elector, Elector.polling_station_id == PollingStation.id)
@@ -1800,6 +1815,9 @@ def all_availability(db: Session, ac_ids: list[int] | None = None,
                 avs[ac_id].current_stations += n
             else:
                 avs[ac_id].historical_stations += n
+    for ac_id, n in counts.get("ocr_stations", []):
+        if ac_id in avs:
+            avs[ac_id].ocr_stations += n
     for ac_id, ed, n in counts["electors"]:
         if ac_id in avs:
             if ed == EDITION_CURRENT:
@@ -1873,6 +1891,7 @@ def state_summary(db: Session, state_id: int | None = None) -> dict:
         "districts": len(districts), "acs_current": len(cur),
         "acs_historical": len(avs) - len(cur),
         "stations_current": sum(a.current_stations for a in avs),
+        "stations_ocr": sum(a.ocr_stations for a in avs),
         "acs_with_stations": sum(1 for a in cur if a.current_stations),
         "electors": sum(a.historical_roll_records + a.current_roll_records for a in avs),
         "mappings": len(_state_mapping_rows(db, sid)),

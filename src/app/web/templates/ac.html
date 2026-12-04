@@ -135,7 +135,7 @@
       {% for r in o.rows %}
       <tr data-href="/station/{{ r.station_id }}" data-search="{{ (r.part_number|string ~ ' ' ~ (r.name or '') ~ ' ' ~ (r.name_local or '') ~ ' ' ~ (r.areas or ''))|lower }}">
         <td class="num" data-v="{{ r.part_number }}"><a href="/station/{{ r.station_id }}"><strong>{{ r.part_number }}</strong></a></td>
-        <td>{{ r.name or r.name_local or '—' }}{% if r.name_local and r.name_local != r.name %}<span class="sub">{{ r.name_local|truncate(70) }}</span>{% endif %}</td>
+        <td>{{ r.name or r.name_local or '—' }}{% if r.extraction_method == 'ocr' %} {{ ui.chip('warn', 'Review required', 'Read by OCR from a scanned list') }}{% endif %}{% if r.name_local and r.name_local != r.name %}<span class="sub">{{ r.name_local|truncate(70) }}</span>{% endif %}</td>
         <td class="small">{{ (r.areas or '—')|truncate(60) }}</td>
         {% if av.mapping_status != 'none' %}<td data-v="{{ {'verified': 0, 'review': 1}.get(r.mapping_status, 2) }}">{{ ui.mapstatus(r.mapping_status, r.mapping_note) }}</td>{% endif %}
       </tr>
